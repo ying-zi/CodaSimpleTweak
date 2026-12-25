@@ -1,0 +1,64 @@
+name: Build CodaSimpleTweak dylib
+
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+concurrency:
+  group: build-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  build:
+    runs-on: macos-26-intel
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Select Xcode 26 if present
+        run: |
+          XCODE26=$(ls -d /Applications/Xcode_26*.app 2>/dev/null | sort -V | tail -1)
+          if [ -n "$XCODE26" ]; then sudo xcode-select -s "$XCODE26/Contents/Developer"; fi
+          xcodebuild -version
+
+      - name: Build dylib (arm64, min iOS 16.0)
+        run: |
+          SDK=$(xcrun -sdk iphoneos --show-sdk-path)
+          xcrun -sdk iphoneos clang -arch arm64 -miphoneos-version-min=16.0 \
+            -fobjc-arc -O2 -Wall -c src/CodaSimpleTweak.m -o CodaSimpleTweak.o
+          xcrun -sdk iphoneos swiftc -target arm64-apple-ios16.0 \
+            -sdk "$SDK" -O -parse-as-library -c src/Bridge.swift \
+            -o Bridge.o
+          xcrun -sdk iphoneos clang -arch arm64 -miphoneos-version-min=16.0 \
+            -dynamiclib -o CodaSimpleTweak.dylib CodaSimpleTweak.o Bridge.o \
+            -Xlinker -install_name -Xlinker @executable_path/Frameworks/CodaSimpleTweak.dylib \
+            -Xlinker -undefined -Xlinker dynamic_lookup \
+            -framework UIKit -framework Foundation \
+            -framework MediaPlayer -framework QuartzCore -framework CoreGraphics
+          file CodaSimpleTweak.dylib
+          otool -L CodaSimpleTweak.dylib
+          strings CodaSimpleTweak.dylib | grep -F 'CodaSimpleTweak v0.1.0'
+          # Load-failure guard: the bridge class symbol must be
+          # DEFINED in this dylib, with no undefined symbol left
+          # for flat-namespace resolution.
+          nm CodaSimpleTweak.dylib | grep -E ' [TtDdSs] _OBJC_CLASS_\$_YZBridge$'
+          if nm -u CodaSimpleTweak.dylib | grep -E 'YZBridge|toggleLike'; then
+            echo 'FAIL: undefined bridge/host symbol left for dyld'; exit 1
+          fi
+          if command -v dyld_info >/dev/null; then
+            dyld_info -bind CodaSimpleTweak.dylib | tee /tmp/binds.txt
+            if grep -i 'flat' /tmp/binds.txt; then
+              echo 'FAIL: flat-namespace bind present'; exit 1
+            fi
+          fi
+          echo 'symbol checks passed'
+          strip -x CodaSimpleTweak.dylib
+          ls -l CodaSimpleTweak.dylib
+
+      - name: Upload dylib artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: CodaSimpleTweak-dylib
+          path: CodaSimpleTweak.dylib
+          retention-days: 14
