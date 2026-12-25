@@ -29,7 +29,7 @@
 #include <string.h>
 #include <stdint.h>
 
-static NSString *const kVersion = @"CodaSimpleTweak v0.1.2";
+static NSString *const kVersion = @"CodaSimpleTweak v0.1.3";
 static NSString *const kAutoplayDefaultsKey =
     @"CodaSimpleTweak.autoplayOnLaunch";
 static BOOL YZAutoplayEnabled(void) {
@@ -920,7 +920,7 @@ static void YZResolveNative(void) {
 @implementation YZSettingsViewController
 - (void)viewDidLoad {
     [super viewDidLoad];
-    self.title = @"插件设置";
+    self.title = @"简洁版";
     self.view.backgroundColor =
         [UIColor systemGroupedBackgroundColor];
     UIView *card = [[UIView alloc] init];
@@ -3754,7 +3754,7 @@ static void YZResolveNative(void) {
     if (!entry || entry.superview != bar) {
         [entry removeFromSuperview];
         entry = [UIButton buttonWithType:UIButtonTypeCustom];
-        [entry setTitle:@"插件" forState:UIControlStateNormal];
+        [entry setTitle:@"简洁版" forState:UIControlStateNormal];
         UIColor *red = [UIColor colorWithRed:0.925
                                        green:0.286
                                         blue:0.286
