@@ -29,7 +29,7 @@
 #include <string.h>
 #include <stdint.h>
 
-static NSString *const kVersion = @"CodaSimpleTweak v0.1.3";
+static NSString *const kVersion = @"CodaSimpleTweak v0.1.4";
 static NSString *const kAutoplayDefaultsKey =
     @"CodaSimpleTweak.autoplayOnLaunch";
 static BOOL YZAutoplayEnabled(void) {
@@ -920,7 +920,12 @@ static void YZResolveNative(void) {
 @implementation YZSettingsViewController
 - (void)viewDidLoad {
     [super viewDidLoad];
-    self.title = @"简洁版";
+    // No large title: the entry button already says 简洁版,
+    // repeating it as a page title is redundant.
+    self.title = nil;
+    self.navigationItem.title = nil;
+    self.navigationItem.largeTitleDisplayMode =
+        UINavigationItemLargeTitleDisplayModeNever;
     self.view.backgroundColor =
         [UIColor systemGroupedBackgroundColor];
     UIView *card = [[UIView alloc] init];
@@ -3808,11 +3813,26 @@ static void YZResolveNative(void) {
     CGRect done = [self doneCapsuleFrameInBar:bar];
     CGRect f;
     if (!CGRectIsEmpty(done)) {
+        // Mirror 完成 height/center/edge inset, but width
+        // from our own title plus the same total side
+        // padding 完成 keeps around its two characters.
+        // Copying its width verbatim squeezed 简洁版
+        // (three characters) against the capsule edges.
+        UIFont *font = entry.titleLabel.font;
+        CGFloat doneTextW = [@"完成" sizeWithAttributes:
+            @{NSFontAttributeName: font}].width;
+        CGFloat entryTextW = [@"简洁版" sizeWithAttributes:
+            @{NSFontAttributeName: font}].width;
+        CGFloat padding = MAX(24.0, done.size.width - doneTextW);
         f = CGRectMake(bar.bounds.size.width - CGRectGetMaxX(done),
                        done.origin.y,
-                       done.size.width, done.size.height);
+                       ceil(entryTextW + padding),
+                       done.size.height);
     } else {
-        f = CGRectMake(16, 0, 64, 48);
+        UIFont *font = entry.titleLabel.font;
+        CGFloat entryTextW = [@"简洁版" sizeWithAttributes:
+            @{NSFontAttributeName: font}].width;
+        f = CGRectMake(16, 0, ceil(entryTextW + 32.0), 48);
         f.origin.y = MAX(0, (44.0 - f.size.height) / 2.0);
     }
     if (!CGRectEqualToRect(entry.frame, f)) entry.frame = f;
