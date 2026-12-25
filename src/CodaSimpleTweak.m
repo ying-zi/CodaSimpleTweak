@@ -29,7 +29,7 @@
 #include <string.h>
 #include <stdint.h>
 
-static NSString *const kVersion = @"CodaSimpleTweak v0.1.4";
+static NSString *const kVersion = @"CodaSimpleTweak v0.1.5";
 static NSString *const kAutoplayDefaultsKey =
     @"CodaSimpleTweak.autoplayOnLaunch";
 static BOOL YZAutoplayEnabled(void) {
@@ -1060,7 +1060,6 @@ static void YZResolveNative(void) {
 - (BOOL)containerHoldsHostUI:(UIView *)top;
 @property (nonatomic, weak) UITabBarController *tabs;
 @property (nonatomic, strong) UIView *bar;
-@property (nonatomic, assign) CGFloat barDiameter;
 @property (nonatomic, strong) UIButton *leftButton;
 @property (nonatomic, strong) UIButton *rightButton;
 @property (nonatomic, strong) UIView *capsule;
@@ -1180,12 +1179,10 @@ static void YZResolveNative(void) {
 // presentation settles underneath (removing it at drawer
 // completion flashed the still-presented native portrait
 // page, v1.5.39 video frame ~3.75s).
-@property (nonatomic, assign) BOOL returnDrawerLanded;
 @property (nonatomic, assign) NSTimeInterval transitionCoverRemoveAt;
 @property (nonatomic, assign) BOOL transitionCoverRemovalScheduled;
 @property (nonatomic, assign) NSTimeInterval transitionTickAt;
 // Landscape->portrait: portrait drawer-push pending.
-@property (nonatomic, assign) BOOL returnDrawerPending;
 // Portrait->landscape: slide-down reveal pending.
 @property (nonatomic, assign) BOOL landscapeRevealPending;
 @property (nonatomic, assign) BOOL manualLandscape;
@@ -1229,7 +1226,6 @@ static void YZResolveNative(void) {
 @property (nonatomic, assign) BOOL nativePortraitHold;
 @property (nonatomic, assign) NSTimeInterval lastPortraitReassertAt;
 @property (nonatomic, assign) NSTimeInterval precacheNotBefore;
-@property (nonatomic, assign) NSInteger swipeDirection;
 @property (nonatomic, strong) NSArray<NSDictionary *> *swipeNeighbors;
 @property (nonatomic, assign) BOOL swipeNoPrevious;
 @property (nonatomic, strong) NSMutableDictionary<NSString *, UIImage *> *coverCache;
@@ -1263,7 +1259,6 @@ static void YZResolveNative(void) {
 - (void)tick;
 - (void)willTransitionToSize:(CGSize)size coordinator:(id)coordinator;
 - (BOOL)handleInterceptedGeometry:(id)preferences;
-- (void)correctTransitionCoverRotation;
 - (void)noteNowPlayingWrite:(NSDictionary *)info;
 - (void)updateCapsuleRing;
 - (void)layoutCapsuleInfo;
@@ -1632,7 +1627,6 @@ static void YZResolveNative(void) {
                 [window bringSubviewToFront:self.transitionCover];
         }
     }
-    [self correctTransitionCoverRotation];
     if (window && !self.nativeReturnActive &&
         ![self isLandscapeWindow:window] &&
         now > self.backdropRemoveAt) {
@@ -1684,13 +1678,6 @@ static void YZResolveNative(void) {
     }
     // v1.8.21: system menu direction/position untouched
     // (see top note); it is only closed on shake-back.
-    if (self.returnDrawerLanded && [self isPlayerOpen] &&
-        self.portraitRestoreUntil == 0 &&
-        self.transitionCoverRemoveAt > now + 0.3) {
-        // Formal page settled under the identical cover:
-        // remove it shortly, no native page left to flash.
-        self.transitionCoverRemoveAt = now + 0.3;
-    }
     [self updateTransitionCover];
     if ([self isPlayerOpen]) {
         [self refreshLyricsOnly];
@@ -1832,10 +1819,8 @@ static void YZResolveNative(void) {
     [self.transitionCover removeFromSuperview];
     self.transitionCover = nil;
     self.transitionDrawerAnimating = NO;
-    self.returnDrawerLanded = NO;
     self.transitionCoverRemoveAt = 0;
     self.transitionCoverRemovalScheduled = NO;
-    self.returnDrawerPending = NO;
     self.landscapeRevealPending = NO;
 }
 
@@ -1855,7 +1840,6 @@ static void YZResolveNative(void) {
 /// and is removed once the formal page settles under it.
 - (void)showDrawerCoverInWindow:(UIWindow *)window
                      stillImage:(UIImage *)stillImage
-                    drawerImage:(UIImage *)drawerImage
                     targetSize:(CGSize)targetSize
                    coordinator:(id)coordinator {
     [self removeTransitionCoverNow];
@@ -1898,17 +1882,7 @@ static void YZResolveNative(void) {
     // animation below moves it to the target bounds center.
     cover.center = CGPointMake(CGRectGetMidX(window.bounds),
                                CGRectGetMidY(window.bounds));
-    // Return trip: the window is still landscape, so start
-    // pre-rotated by the coordinator targetTransform -- that
-    // is exactly the counter-rotation the go trip ended with,
-    // and animating initial * inverse(target) lands identity
-    // upright in portrait. Go trip starts identity.
     CGAffineTransform initial = CGAffineTransformIdentity;
-    if (drawerImage && coordinator) {
-        initial = [coordinator targetTransform];
-        cover.transform = initial;
-        self.returnDrawerPending = YES;
-    }
     [window addSubview:cover];
     self.transitionCover = cover;
     if (coordinator) {
@@ -1926,25 +1900,9 @@ static void YZResolveNative(void) {
     }
     self.transitionCoverRemoveAt =
         [NSDate timeIntervalSinceReferenceDate] + 4.0;
-    YZLog(@"transition: drawer cover shown drawer=%d",
-          drawerImage != nil);
+    YZLog(@"transition: drawer cover shown");
 }
 
-/// Per-frame exact counter-rotation: read the cover
-/// window's presentation-layer rotation (the system's own
-/// in-flight rotation) and apply its inverse to the cover,
-/// recentered on the superview. The snapshot page stays
-/// visually still while the host rotates underneath; then
-/// the drawer slide/push runs in portrait coordinates.
-- (void)correctTransitionCoverRotation {
-    // Intentionally empty (v1.5.42): the coordinator
-    // animateAlongsideTransition in showDrawerCover is the
-    // only rotation driver. The old per-frame version read
-    // the cover WINDOW layer angle (always 0 -- the scene
-    // rotates the root view, not the window) and reset the
-    // cover transform to identity every frame, which is what
-    // left the page offset half-screen in v1.5.40.
-}
 
 
 /// Manual landscape (v1.5.44, user scheme): intercept the
@@ -2806,7 +2764,6 @@ static void YZResolveNative(void) {
     if (!self.bar) [self buildBar];
     if (self.bar.superview != window) [window addSubview:self.bar];
     CGFloat diameter = b.height * 0.15;
-    self.barDiameter = diameter;
     self.bar.bounds = CGRectMake(0, 0, b.height, diameter);
     // Portrait bottom centre, mapped into landscape coords:
     // offset from centre along the page's local +y.
@@ -3017,7 +2974,7 @@ static void YZResolveNative(void) {
         UIImage *img = [self renderedImageOfView:window];
         if (!img) return;
         [self showDrawerCoverInWindow:window stillImage:img
-                          drawerImage:nil targetSize:size
+                          targetSize:size
                           coordinator:coordinator];
         self.landscapeRevealPending = YES;
         YZLog(@"transition: pre-cover portrait->landscape");
@@ -3103,29 +3060,10 @@ static void YZResolveNative(void) {
         }];
 }
 
-- (void)startReturnDrawerInWindow:(UIWindow *)window {
-    if (!self.returnDrawerPending || !self.transitionCover)
-        return;
-    self.returnDrawerPending = NO;
-    (void)window;
-    // No second drawer layer (v1.5.42): the cover itself is
-    // the portrait page, already rotating upright with the
-    // interface over the landscape page. The old dimmed
-    // backdrop + identical drawer pushed over it was the
-    // double-layer the user kept seeing. Just mark landed;
-    // displayTick removes the cover once the formal page
-    // has settled underneath (identical page, no flash).
-    self.transitionDrawerAnimating = NO;
-    self.returnDrawerLanded = YES;
-    self.transitionCoverRemoveAt =
-        [NSDate timeIntervalSinceReferenceDate] + 4.0;
-    YZLog(@"transition: return cover landed");
-}
-
 - (void)scheduleTransitionCoverRemovalAfter:(NSTimeInterval)delay {
     // Safety net only; the drawer animations remove the
     // cover themselves. Never cut a pending drawer short.
-    if (!self.transitionCover || self.returnDrawerPending ||
+    if (!self.transitionCover ||
         self.landscapeRevealPending ||
         self.transitionDrawerAnimating ||
         self.transitionCoverRemovalScheduled) return;
@@ -3474,9 +3412,6 @@ static void YZResolveNative(void) {
                 UIImage *fresh =
                     [self renderedImageOfView:window];
                 self.transitionCover.hidden = NO;
-                UIImageView *imgView = (UIImageView *)
-                    [self.transitionCover viewWithTag:1];
-                if (fresh && imgView) imgView.image = fresh;
                 UIImageView *backdropView = (UIImageView *)
                     [self.transitionCover viewWithTag:2];
                 if (fresh && backdropView) backdropView.image = fresh;
@@ -3486,9 +3421,6 @@ static void YZResolveNative(void) {
             // Quick shake-back onto a tab page: cover already
             // masks the hand-off, just let it fade once settled.
             [self scheduleTransitionCoverRemovalAfter:0.3];
-        }
-        if (self.portraitRestoreToPlayer) {
-            [self startReturnDrawerInWindow:window];
         }
         self.portraitRestoreUntil =
             [NSDate timeIntervalSinceReferenceDate] + 3.0;
@@ -4251,7 +4183,6 @@ static void YZResolveNative(void) {
     CGRect barFrame = CGRectMake(0, barY, width, diameter);
     if (!CGRectEqualToRect(self.bar.frame, barFrame))
         self.bar.frame = barFrame;
-    self.barDiameter = diameter;
 
     CGRect leftFrame = CGRectMake(margin, 0, diameter, diameter);
     if (!CGRectEqualToRect(self.leftButton.frame, leftFrame))
@@ -5454,7 +5385,6 @@ static void YZResolveNative(void) {
         [row[@"pic"] isKindOfClass:[NSString class]] ? row[@"pic"] : @""];
     if ([key isEqualToString:self.swipePreviewKey]) return;
     self.swipePreviewKey = key;
-    self.swipeDirection = direction;
     // Fast swipe with nothing precached (or no neighbor row at
     // all) still slides a whole page in: skeleton cover block +
     // title bars, filled in place when real content lands —
@@ -5582,7 +5512,6 @@ static void YZResolveNative(void) {
         CGPoint start = [pan locationInView:view];
         self.swipeStart = start;
         self.swipeCommitted = NO;
-        self.swipeDirection = 0;
         self.swipePreviewKey = nil;
         // Bottom band (title/progress/bar) keeps its touches.
         self.swipeEligible = start.y < height - 170;
@@ -5611,7 +5540,6 @@ static void YZResolveNative(void) {
             // rebounds to the same song.
             preview.hidden = YES;
             self.swipePreviewKey = nil;
-            self.swipeDirection = direction;
             [self applySwipeOffset:MIN(dy * 0.3, 100) root:view];
             return;
         }
@@ -5638,7 +5566,6 @@ static void YZResolveNative(void) {
                 // settle point (device feedback).
                 preview.hidden = YES;
                 self.swipePreviewKey = nil;
-                self.swipeDirection = 0;
                 self.swipeActive = NO;
             }];
         return;
@@ -5663,7 +5590,6 @@ static void YZResolveNative(void) {
             } completion:^(BOOL finished) {
                 preview.hidden = YES;
                 self.swipePreviewKey = nil;
-                self.swipeDirection = 0;
                 self.swipeActive = NO;
             }];
         return;
@@ -5740,7 +5666,6 @@ static void YZResolveNative(void) {
             if (direction < 0) YZNextTrack(); else YZPreviousTrack();
             [self applySwipeOffset:0 root:view];
             preview.hidden = YES;
-            self.swipeDirection = 0;
             self.swipePreviewKey = nil;
             self.swipeActive = NO;
             // Queue is about to change again; force the next
