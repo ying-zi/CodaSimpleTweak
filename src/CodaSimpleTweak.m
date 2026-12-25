@@ -29,7 +29,7 @@
 #include <string.h>
 #include <stdint.h>
 
-static NSString *const kVersion = @"CodaSimpleTweak v0.1.1";
+static NSString *const kVersion = @"CodaSimpleTweak v0.1.2";
 static NSString *const kAutoplayDefaultsKey =
     @"CodaSimpleTweak.autoplayOnLaunch";
 static BOOL YZAutoplayEnabled(void) {
@@ -37,6 +37,23 @@ static BOOL YZAutoplayEnabled(void) {
         objectForKey:kAutoplayDefaultsKey];
     return v ? [v boolValue] : YES;
 }
+/// Plugin-settings entry route, chosen by the user in our
+/// settings page (pull-down selector, never two switches --
+/// switches would imply both can be off and lock the user
+/// out). Exactly one route is always live:
+///   0 = both (default, pre-selector behaviour)
+///   1 = settings-page button only
+///   2 = two-finger long press only
+static NSString *const kEntryModeDefaultsKey =
+    @"CodaSimpleTweak.entryMode";
+static NSInteger YZEntryMode(void) {
+    id v = [[NSUserDefaults standardUserDefaults]
+        objectForKey:kEntryModeDefaultsKey];
+    NSInteger m = v ? [v integerValue] : 0;
+    return (m >= 0 && m <= 2) ? m : 0;
+}
+static BOOL YZEntryButtonEnabled(void) { return YZEntryMode() != 2; }
+static BOOL YZEntryGestureEnabled(void) { return YZEntryMode() != 1; }
 static NSUInteger gSupportedOverrideMask;
 static void YZEnsureSupportedOverrideInstalled(void);
 static void YZSetSupportedOverride(NSUInteger mask);
@@ -892,9 +909,12 @@ static void YZResolveNative(void) {
 
 /// Our settings page, pushed from the top-left entry injected
 /// into the host settings page (the original fork's route).
-/// One switch for now: open-app autoplay. No explanatory
-/// small print -- the row label is the explanation.
+/// Rows: open-app autoplay switch, and the entry-route
+/// pull-down selector (both / settings button / two-finger
+/// long press). No explanatory small print -- the row
+/// labels are the explanation.
 @interface YZSettingsViewController : UIViewController
+@property (nonatomic, strong) UIButton *entryModeButton;
 @end
 
 @implementation YZSettingsViewController
@@ -920,6 +940,23 @@ static void YZResolveNative(void) {
         forControlEvents:UIControlEventValueChanged];
     toggle.translatesAutoresizingMaskIntoConstraints = NO;
     [card addSubview:toggle];
+    UIView *entryCard = [[UIView alloc] init];
+    entryCard.backgroundColor =
+        [UIColor secondarySystemGroupedBackgroundColor];
+    entryCard.layer.cornerRadius = 12;
+    entryCard.translatesAutoresizingMaskIntoConstraints = NO;
+    [self.view addSubview:entryCard];
+    UILabel *entryLabel = [[UILabel alloc] init];
+    entryLabel.text = @"插件入口";
+    entryLabel.font = [UIFont systemFontOfSize:17];
+    entryLabel.translatesAutoresizingMaskIntoConstraints = NO;
+    [entryCard addSubview:entryLabel];
+    UIButton *entryButton = [UIButton buttonWithType:UIButtonTypeSystem];
+    entryButton.showsMenuAsPrimaryAction = YES;
+    entryButton.translatesAutoresizingMaskIntoConstraints = NO;
+    [entryCard addSubview:entryButton];
+    self.entryModeButton = entryButton;
+    [self refreshEntryModeButton];
     UILabel *version = [[UILabel alloc] init];
     version.text = kVersion;
     version.font = [UIFont systemFontOfSize:13];
@@ -942,13 +979,66 @@ static void YZResolveNative(void) {
         [toggle.trailingAnchor constraintEqualToAnchor:card.trailingAnchor
             constant:-16],
         [toggle.centerYAnchor constraintEqualToAnchor:card.centerYAnchor],
-        [version.topAnchor constraintEqualToAnchor:card.bottomAnchor
+        [entryCard.topAnchor constraintEqualToAnchor:card.bottomAnchor
+            constant:12],
+        [entryCard.leadingAnchor constraintEqualToAnchor:safe.leadingAnchor
+            constant:16],
+        [entryCard.trailingAnchor constraintEqualToAnchor:safe.trailingAnchor
+            constant:-16],
+        [entryCard.heightAnchor constraintEqualToConstant:56],
+        [entryLabel.leadingAnchor constraintEqualToAnchor:entryCard.leadingAnchor
+            constant:16],
+        [entryLabel.centerYAnchor constraintEqualToAnchor:entryCard.centerYAnchor],
+        [entryButton.trailingAnchor constraintEqualToAnchor:entryCard.trailingAnchor
+            constant:-8],
+        [entryButton.centerYAnchor constraintEqualToAnchor:entryCard.centerYAnchor],
+        [version.topAnchor constraintEqualToAnchor:entryCard.bottomAnchor
             constant:16],
         [version.leadingAnchor constraintEqualToAnchor:safe.leadingAnchor
             constant:16],
         [version.trailingAnchor constraintEqualToAnchor:safe.trailingAnchor
             constant:-16],
     ]];
+}
+/// Rebuild the pull-down menu so the checkmark and the
+/// button title always show the stored route.
+- (void)refreshEntryModeButton {
+    NSArray<NSString *> *titles =
+        @[@"两者", @"设置页按钮", @"双指长按"];
+    NSInteger mode = YZEntryMode();
+    __weak typeof(self) weakSelf = self;
+    NSMutableArray<UIMenuElement *> *actions =
+        [NSMutableArray array];
+    for (NSInteger i = 0; i < (NSInteger)titles.count; i++) {
+        UIAction *action = [UIAction
+            actionWithTitle:titles[i]
+                      image:nil
+                 identifier:nil
+                    handler:^(__kindof UIAction *a) {
+            [[NSUserDefaults standardUserDefaults]
+                setInteger:i forKey:kEntryModeDefaultsKey];
+            YZLog(@"settings: entryMode=%ld", (long)i);
+            [weakSelf refreshEntryModeButton];
+        }];
+        action.state = (i == mode)
+            ? UIMenuElementStateOn : UIMenuElementStateOff;
+        [actions addObject:action];
+    }
+    self.entryModeButton.menu = [UIMenu menuWithChildren:actions];
+    UIButtonConfiguration *config =
+        [UIButtonConfiguration plainButtonConfiguration];
+    config.title = titles[mode];
+    config.image = [UIImage
+        systemImageNamed:@"chevron.up.chevron.down"];
+    config.imagePlacement = NSDirectionalRectEdgeTrailing;
+    config.imagePadding = 6;
+    config.preferredSymbolConfigurationForImage =
+        [UIImageSymbolConfiguration
+            configurationWithPointSize:13
+                                weight:UIFontWeightSemibold];
+    self.entryModeButton.configuration = config;
+    self.entryModeButton.titleLabel.font =
+        [UIFont systemFontOfSize:17];
 }
 - (void)autoplayToggled:(UISwitch *)toggle {
     [[NSUserDefaults standardUserDefaults]
@@ -3595,6 +3685,12 @@ static void YZResolveNative(void) {
 /// grabs/covers the settings-page entry. Installed once on
 /// the window (tick re-checks; window swap re-installs).
 - (void)installSettingsGestureIfNeeded:(UIWindow *)window {
+    if (!YZEntryGestureEnabled()) {
+        [self.settingsGesture.view
+            removeGestureRecognizer:self.settingsGesture];
+        self.settingsGesture = nil;
+        return;
+    }
     if (self.settingsGesture &&
         self.settingsGesture.view == window) return;
     [self.settingsGesture.view
@@ -3622,11 +3718,17 @@ static void YZResolveNative(void) {
 
 - (void)handleSettingsGesture:(UILongPressGestureRecognizer *)g {
     if (g.state != UIGestureRecognizerStateBegan) return;
+    if (!YZEntryGestureEnabled()) return;
     YZLog(@"settings: two-finger long press");
     [self openPluginSettings:g];
 }
 
 - (void)injectSettingsEntryIfNeeded:(UIWindow *)window {
+    if (!YZEntryButtonEnabled()) {
+        [self.settingsEntryButton removeFromSuperview];
+        self.settingsEntryButton = nil;
+        return;
+    }
     UIViewController *presented = nil;
     UIViewController *vc = window.rootViewController;
     while (vc.presentedViewController) {
