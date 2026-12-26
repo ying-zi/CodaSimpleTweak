@@ -27,3 +27,8 @@ GitHub Actions（macos-26-intel）自动构建未签名 arm64 dylib，
 
 - `src/CodaSimpleTweak.m` — 插件主体（ObjC，hook 与自绘 UI）
 - `src/Bridge.swift` — 读宿主模型状态（Mirror）与原生动作桥
+
+## 封存说明
+
+CodaSimpleTweak v0.1.7 为封存定型版，绑定官方 Coda 0.1.7。
+已在官方 Coda 0.1.8 beta 实测不适用；官方更新后本插件不再维护适配。
