@@ -29,7 +29,7 @@
 #include <string.h>
 #include <stdint.h>
 
-static NSString *const kVersion = @"CodaSimpleTweak v0.1.14";
+static NSString *const kVersion = @"CodaSimpleTweak v0.1.7";
 static NSString *const kAutoplayDefaultsKey =
     @"CodaSimpleTweak.autoplayOnLaunch";
 static BOOL YZAutoplayEnabled(void) {
@@ -1098,16 +1098,6 @@ static void YZResolveNative(void) {
 @property (nonatomic, assign) BOOL fullLyrics;
 // In-page panel: 0 none, 3 queue (favorite/comments cut).
 @property (nonatomic, assign) NSInteger panelMode;
-// Native more-menu transplant (v0.1.13): UIMenu captured
-// from the host's own more button (NowPlayingTrackMoreMenu,
-// accessibilityIdentifier immersiveMoreMenu), keyed by track
-// because menu actions capture the track they were built for.
-@property (nonatomic, strong) UIMenu *cachedMoreMenu;
-@property (nonatomic, assign) NSInteger cachedMoreMenuTrackID;
-@property (nonatomic, assign) BOOL morePresentingCachedMenu;
-@property (nonatomic, strong) UIView *moreCover;
-@property (nonatomic, assign) BOOL moreFlowActive;
-@property (nonatomic, assign) NSInteger moreFlowGeneration;
 @property (nonatomic, strong) UIView *panelView;
 @property (nonatomic, assign) NSInteger panelTrackID;
 @property (nonatomic, copy) NSString *songTitle;
@@ -1688,16 +1678,6 @@ static void YZResolveNative(void) {
         if (self.transitionCover &&
             self.transitionCover.superview == window)
             [window bringSubviewToFront:self.transitionCover];
-    }
-    // More-menu capture flow (v0.1.14): the opaque snapshot
-    // cover must stay above every presentation container the
-    // host inserts while we open/close its native page under
-    // it, or the native page flashes as an intermediate page
-    // (v0.1.13 device video).
-    if (window && self.moreCover &&
-        self.moreCover.superview == window &&
-        window.subviews.lastObject != self.moreCover) {
-        [window bringSubviewToFront:self.moreCover];
     }
     // v1.8.21: system menu direction/position untouched
     // (see top note); it is only closed on shake-back.
@@ -3112,26 +3092,6 @@ static void YZResolveNative(void) {
     }
     [self injectSettingsEntryIfNeeded:window];
     [self installSettingsGestureIfNeeded:window];
-    // Opportunistic native more-menu capture (v0.1.14): while
-    // the host native page is open for other reasons (native
-    // landscape, user opened it), harvest its UIMenu so a
-    // later portrait tap presents it directly with no native
-    // page round trip at all.
-    if (!self.moreFlowActive &&
-        self.cachedMoreMenuTrackID != [self currentTrackID]) {
-        // Stale menu must not stay armed on our button: with
-        // showsMenuAsPrimaryAction the system would present
-        // the previous track's menu on the next tap.
-        UIButton *moreBtn = (UIButton *)
-            [self.playerVC.view viewWithTag:8064];
-        if (moreBtn.menu) {
-            moreBtn.menu = nil;
-            moreBtn.showsMenuAsPrimaryAction = NO;
-        }
-        id svcMore = YZPlayerService();
-        if (svcMore && [YZBridge nativePlayerShown:svcMore])
-            [self captureNativeMoreMenuIfAvailable];
-    }
     // Manual-landscape watchdog + state hygiene (v1.5.49).
     // Every path out of manual landscape -- shake-back, native
     // handle close, entry failure, stuck exit -- must restore
@@ -4945,30 +4905,6 @@ static void YZResolveNative(void) {
         forControlEvents:UIControlEventTouchUpInside];
     [root addSubview:queueButton];
 
-    // Native more (three dots), rightmost title-row slot;
-    // queue shifts one slot left (v0.1.13, user scheme: the
-    // portrait page gets the native menu entry so the menu
-    // no longer requires shaking into landscape, where its
-    // direction stays the tolerated known issue). Same
-    // 44pt frame / tint as the queue button; glyph matches
-    // the host portrait more label (ellipsis, semibold).
-    UIButton *moreButton =
-        [UIButton buttonWithType:UIButtonTypeSystem];
-    moreButton.tag = 8064;
-    UIImageSymbolConfiguration *moreCfg =
-        [UIImageSymbolConfiguration
-            configurationWithPointSize:20
-            weight:UIImageSymbolWeightSemibold];
-    [moreButton setImage:[[UIImage systemImageNamed:@"ellipsis"]
-        imageByApplyingSymbolConfiguration:moreCfg]
-        forState:UIControlStateNormal];
-    moreButton.tintColor = [[UIColor whiteColor]
-        colorWithAlphaComponent:0.65];
-    moreButton.accessibilityLabel = @"更多操作";
-    [moreButton addTarget:self action:@selector(handleMoreTap:)
-        forControlEvents:UIControlEventTouchUpInside];
-    [root addSubview:moreButton];
-
     UIView *preview = [[UIView alloc] init];
     preview.tag = 8070;
     preview.hidden = YES;
@@ -5047,19 +4983,6 @@ static void YZResolveNative(void) {
     previewQueueIcon.tintColor = [[UIColor whiteColor]
         colorWithAlphaComponent:0.65];
     [preview addSubview:previewQueueIcon];
-    UIImageView *previewMoreIcon = [[UIImageView alloc] init];
-    previewMoreIcon.tag = 8078;
-    previewMoreIcon.contentMode = UIViewContentModeCenter;
-    UIImageSymbolConfiguration *previewMoreCfg =
-        [UIImageSymbolConfiguration
-            configurationWithPointSize:20
-            weight:UIImageSymbolWeightSemibold];
-    previewMoreIcon.image =
-        [[UIImage systemImageNamed:@"ellipsis"]
-            imageByApplyingSymbolConfiguration:previewMoreCfg];
-    previewMoreIcon.tintColor = [[UIColor whiteColor]
-        colorWithAlphaComponent:0.65];
-    [preview addSubview:previewMoreIcon];
     UIView *previewLine = [[UIView alloc] init];
     previewLine.tag = 8080;
     previewLine.backgroundColor =
@@ -5592,8 +5515,6 @@ static void YZResolveNative(void) {
     artistBar.hidden = artist.text.length > 0;
     YZSetSkeletonPulse(artistBar, !artistBar.hidden);
     [preview viewWithTag:8079].frame =
-        CGRectMake(width - 24 - 100, titleRowY, 44, 44);
-    [preview viewWithTag:8078].frame =
         CGRectMake(width - 24 - 50, titleRowY, 44, 44);
     [preview viewWithTag:8080].frame =
         CGRectMake(24, progressY + 0.5, width - 48, 3);
@@ -6105,8 +6026,6 @@ static void YZResolveNative(void) {
     title.frame = CGRectMake(24, titleRowY, width - 48 - 150, 26);
     artist.frame = CGRectMake(24, titleRowY + 27, width - 48 - 150, 20);
     [root viewWithTag:8062].frame =
-        CGRectMake(width - 24 - 100, titleRowY, 44, 44);
-    [root viewWithTag:8064].frame =
         CGRectMake(width - 24 - 50, titleRowY, 44, 44);
     // Pending with no known title/artist: skeleton bars instead
     // of the previous track's name.
@@ -6165,408 +6084,6 @@ static void YZResolveNative(void) {
 // buttons, progress and bottom bar stay exactly as they are.
 
 - (void)handleQueueTap { [self togglePanel:3]; }
-
-#pragma mark Native more menu (portrait entry)
-
-/// v0.1.14 rewrite after the v0.1.13 device video: one tap
-/// on our portrait more button showed NO menu, flashed the
-/// host native page full-screen, then landed the user on
-/// the recommend tab. Two root causes, both in the old
-/// path:
-///  1) It opened the host native page (showNowPlaying=YES)
-///     while our custom player was already presented as a
-///     full-screen modal from the same tab controller. The
-///     two presentations collided: our page was dismissed
-///     (recommend tab exposed), the native sheet rose over
-///     it, and when it closed there was no custom page to
-///     land back on.
-///  2) It "triggered" the SwiftUI Menu by sendActions:
-///     TouchUpInside on the first UIControl found under the
-///     accessibilityIdentifier view. A SwiftUI Menu with a
-///     PrimitiveButtonStyle (.pressable, host source) is not
-///     a plain UIButton primary action; that trigger does
-///     not present the menu.
-///
-/// New path: never simulate a tap on the host button and
-/// never show the native page. Extract the host's own
-/// UIMenu object (UIButton.menu, or the
-/// UIContextMenuInteraction delegate's configuration
-/// actionProvider -- the same object SwiftUI would present)
-/// and present THAT from our own button, portrait anchor,
-/// host contents/actions untouched. Extraction needs the
-/// native view mounted once per track: either harvested
-/// opportunistically while the native page is open for
-/// other reasons (tick), or under an opaque snapshot cover
-/// of the custom page -- dismiss ours, open native, extract,
-/// close native, reopen ours, drop the cover, present.
-/// The user sees the custom page throughout, then the menu.
-/// Every failure path restores the custom page under the
-/// cover and drops the cover: a tap can never land the
-/// user on another tab.
-
-/// Find the host's own more button in the window hierarchy.
-/// Host source: NowPlayingTrackMoreMenu (NowPlayingView.swift)
-/// is a SwiftUI Menu labelled ellipsis with
-/// accessibilityIdentifier "immersiveMoreMenu"; its contents
-/// (lyrics source/timing, sleep timer, album/artist, share,
-/// download) are the host's -- we never rebuild them here.
-- (UIView *)findNativeMoreView {
-    for (UIScene *scene in
-         UIApplication.sharedApplication.connectedScenes) {
-        if (![scene isKindOfClass:[UIWindowScene class]])
-            continue;
-        for (UIWindow *window in
-             ((UIWindowScene *)scene).windows) {
-            if (window.hidden) continue;
-            NSMutableArray<UIView *> *stack =
-                [NSMutableArray arrayWithArray:window.subviews];
-            while (stack.count) {
-                UIView *view = stack.lastObject;
-                [stack removeLastObject];
-                if (view == self.bar ||
-                    view == self.playerVC.view ||
-                    view == self.moreCover)
-                    continue;
-                if ([view.accessibilityIdentifier
-                        isEqualToString:@"immersiveMoreMenu"])
-                    return view;
-                [stack addObjectsFromArray:view.subviews];
-            }
-        }
-    }
-    return nil;
-}
-
-/// The host UIMenu carried by one candidate view, if any:
-/// a UIButton's menu, or a UIContextMenuInteraction whose
-/// delegate vends a configuration (SwiftUI Menu's backing).
-- (UIMenu *)menuFromCandidateView:(UIView *)view {
-    if ([view isKindOfClass:[UIButton class]]) {
-        UIMenu *menu = [(UIButton *)view menu];
-        if (menu) return menu;
-    }
-    for (id<UIInteraction> interaction in view.interactions) {
-        if (![interaction isKindOfClass:
-                [UIContextMenuInteraction class]])
-            continue;
-        UIContextMenuInteraction *ctx =
-            (UIContextMenuInteraction *)interaction;
-        id<UIContextMenuInteractionDelegate> delegate =
-            ctx.delegate;
-        if (![delegate respondsToSelector:
-                @selector(contextMenuInteraction:
-                    configurationForMenuAtLocation:)])
-            continue;
-        UIMenu *menu = nil;
-        @try {
-            CGPoint center = CGPointMake(
-                CGRectGetMidX(view.bounds),
-                CGRectGetMidY(view.bounds));
-            UIContextMenuConfiguration *config =
-                [delegate contextMenuInteraction:ctx
-                    configurationForMenuAtLocation:center];
-            // actionProvider has no public getter; KVC
-            // reaches the stored block (verified by the
-            // v0.1.14 first build failing on the property).
-            id provider = [config valueForKey:@"actionProvider"];
-            if (provider) {
-                UIMenu * (^block)(NSArray<UIMenuElement *> *) =
-                    provider;
-                menu = block(@[]);
-            }
-        } @catch (NSException *e) {
-            YZLog(@"more menu: config extraction threw %@",
-                  e.name);
-        }
-        if (menu) return menu;
-    }
-    return nil;
-}
-
-/// Extract the host menu from the mounted native more view:
-/// the identified view, its descendants, then its ancestors
-/// (SwiftUI may hang the interaction on any of the three).
-- (UIMenu *)extractNativeMoreMenuFromView:(UIView *)root {
-    NSMutableArray<UIView *> *candidates =
-        [NSMutableArray arrayWithObject:root];
-    NSMutableArray<UIView *> *stack =
-        [NSMutableArray arrayWithArray:root.subviews];
-    while (stack.count && candidates.count < 200) {
-        UIView *view = stack.lastObject;
-        [stack removeLastObject];
-        [candidates addObject:view];
-        [stack addObjectsFromArray:view.subviews];
-    }
-    UIView *ancestor = root.superview;
-    for (int i = 0; ancestor && i < 6; i++) {
-        [candidates addObject:ancestor];
-        ancestor = ancestor.superview;
-    }
-    for (UIView *candidate in candidates) {
-        UIMenu *menu = [self menuFromCandidateView:candidate];
-        if (menu) {
-            YZLog(@"more menu: extracted host menu from %@ "
-                  @"(root %@, %lu candidates)",
-                  NSStringFromClass([candidate class]),
-                  NSStringFromClass([root class]),
-                  (unsigned long)candidates.count);
-            return menu;
-        }
-    }
-    YZLog(@"more menu: no menu object on %@ "
-          @"(%lu candidates, root interactions %lu)",
-          NSStringFromClass([root class]),
-          (unsigned long)candidates.count,
-          (unsigned long)root.interactions.count);
-    return nil;
-}
-
-/// Harvest + cache the host menu if the native view is
-/// mounted right now. Returns YES when a menu for the
-/// current track is cached.
-- (BOOL)captureNativeMoreMenuIfAvailable {
-    NSInteger trackID = [self currentTrackID];
-    if (self.cachedMoreMenu &&
-        self.cachedMoreMenuTrackID == trackID && trackID != 0)
-        return YES;
-    UIView *native = [self findNativeMoreView];
-    if (!native) return NO;
-    UIMenu *menu = [self extractNativeMoreMenuFromView:native];
-    if (!menu) return NO;
-    self.cachedMoreMenu = menu;
-    self.cachedMoreMenuTrackID = trackID;
-    return YES;
-}
-
-/// Present the cached host menu from our own button.
-/// Menu-item actions are the host's; album/artist items
-/// navigate the host tabs underneath our modal, so watch
-/// for a tab change after dismissal and reveal it.
-- (void)presentCachedMoreMenuFromButton:(UIButton *)sender {
-    sender.menu = self.cachedMoreMenu;
-    sender.showsMenuAsPrimaryAction = YES;
-    self.morePresentingCachedMenu = YES;
-    NSInteger tabBefore = self.tabs.selectedIndex;
-    YZLog(@"more menu: presenting host menu from portrait "
-          @"button track=%ld",
-          (long)self.cachedMoreMenuTrackID);
-    [sender sendActionsForControlEvents:
-        UIControlEventTouchUpInside];
-    dispatch_async(dispatch_get_main_queue(), ^{
-        self.morePresentingCachedMenu = NO;
-    });
-    __weak typeof(self) weakSelf = self;
-    for (int i = 1; i <= 40; i++) {
-        dispatch_after(dispatch_time(DISPATCH_TIME_NOW,
-            (int64_t)(i * 0.25 * NSEC_PER_SEC)),
-            dispatch_get_main_queue(), ^{
-            __strong typeof(weakSelf) s = weakSelf;
-            if (!s) return;
-            UIWindow *window = [s hostWindow];
-            BOOL menuOpen = window &&
-                [s findMenuPlatterInWindow:window] != nil;
-            if (menuOpen) return;
-            if (i < 4) return; // let it mount first
-            if (s.tabs.selectedIndex != tabBefore &&
-                [s isPlayerOpen]) {
-                YZLog(@"more menu: destination navigation "
-                      @"detected, revealing tab");
-                [s dismissPlayerAnimated:YES completion:nil];
-            }
-        });
-    }
-}
-
-/// Opaque snapshot of the current screen (custom player +
-/// bar exactly as the user sees them). Everything the
-/// capture flow does to presentations happens under it;
-/// displayTick keeps it frontmost every frame.
-- (BOOL)showMoreCover {
-    UIWindow *window = [self hostWindow];
-    if (!window) return NO;
-    UIImage *shot = [self renderedImageOfView:window];
-    if (!shot) return NO;
-    [self.moreCover removeFromSuperview];
-    UIView *cover = [[UIView alloc]
-        initWithFrame:window.bounds];
-    cover.backgroundColor = [UIColor blackColor];
-    cover.userInteractionEnabled = YES; // swallow taps
-    UIImageView *image = [[UIImageView alloc]
-        initWithFrame:window.bounds];
-    image.image = shot;
-    image.contentMode = UIViewContentModeScaleToFill;
-    [cover addSubview:image];
-    [window addSubview:cover];
-    self.moreCover = cover;
-    return YES;
-}
-
-- (void)removeMoreCover {
-    [self.moreCover removeFromSuperview];
-    self.moreCover = nil;
-}
-
-/// Terminal step of every capture flow, success or failure:
-/// native page closed, custom player reopened, cover
-/// dropped, optionally the menu presented. Landing is the
-/// custom portrait page by construction -- the cover only
-/// comes off once that page is presented again (bounded
-/// force-restore on timeout, still landing there).
-- (void)restoreCustomPlayerForMoreFlow:(NSInteger)generation
-                           presentMenu:(BOOL)presentMenu
-                              attempts:(NSInteger)attempts {
-    if (generation != self.moreFlowGeneration) return;
-    UIWindow *window = [self hostWindow];
-    if (window && self.moreCover &&
-        self.moreCover.superview == window)
-        [window bringSubviewToFront:self.moreCover];
-    id svc = YZPlayerService();
-    BOOL nativeShown = svc &&
-        [YZBridge nativePlayerShown:svc];
-    UIViewController *foreign = [self foreignPresentedVC];
-    if ((nativeShown || foreign) && attempts < 60) {
-        if (nativeShown) YZCloseNativePlayer();
-        __weak typeof(self) weakSelf = self;
-        dispatch_after(dispatch_time(DISPATCH_TIME_NOW,
-            (int64_t)(0.05 * NSEC_PER_SEC)),
-            dispatch_get_main_queue(), ^{
-            [weakSelf restoreCustomPlayerForMoreFlow:generation
-                presentMenu:presentMenu attempts:attempts + 1];
-        });
-        return;
-    }
-    if (foreign) {
-        // Bounded force-clear: a stuck native sheet must not
-        // keep the user off the custom page.
-        YZLog(@"more menu: force-dismissing stuck native "
-              @"page after %ld attempts", (long)attempts);
-        [foreign dismissViewControllerAnimated:NO
-                                    completion:nil];
-    }
-    if (![self isPlayerOpen]) {
-        [self openPlayerAnimated:NO];
-    }
-    __weak typeof(self) weakSelf = self;
-    dispatch_after(dispatch_time(DISPATCH_TIME_NOW,
-        (int64_t)(0.12 * NSEC_PER_SEC)),
-        dispatch_get_main_queue(), ^{
-        __strong typeof(weakSelf) s = weakSelf;
-        if (!s || generation != s.moreFlowGeneration) return;
-        if (![s isPlayerOpen] && attempts < 100) {
-            [s restoreCustomPlayerForMoreFlow:generation
-                presentMenu:presentMenu attempts:attempts + 1];
-            return;
-        }
-        s.moreFlowActive = NO;
-        [s removeMoreCover];
-        s.bar.hidden = NO;
-        [s tick];
-        YZLog(@"more menu: restored custom player "
-              @"presentMenu=%d attempts=%ld",
-              presentMenu, (long)attempts);
-        if (presentMenu && s.cachedMoreMenu) {
-            UIButton *button = (UIButton *)
-                [s.playerVC.view viewWithTag:8064];
-            if (button)
-                [s presentCachedMoreMenuFromButton:button];
-        }
-    });
-}
-
-- (void)failMoreFlow:(NSInteger)generation
-              reason:(NSString *)reason {
-    if (generation != self.moreFlowGeneration) return;
-    YZLog(@"more menu: capture flow failed (%@), restoring "
-          @"custom player with no side effects", reason);
-    YZCloseNativePlayer();
-    [self restoreCustomPlayerForMoreFlow:generation
-                             presentMenu:NO attempts:0];
-}
-
-/// Poll for the mounted native more view under the cover,
-/// extract its menu, then restore + present. Bounded.
-- (void)pollNativeMoreForFlow:(NSInteger)generation
-                     attempts:(NSInteger)attempts {
-    if (generation != self.moreFlowGeneration) return;
-    UIWindow *window = [self hostWindow];
-    if (window && self.moreCover &&
-        self.moreCover.superview == window)
-        [window bringSubviewToFront:self.moreCover];
-    if ([self captureNativeMoreMenuIfAvailable]) {
-        YZLog(@"more menu: captured under cover after %ld "
-              @"polls", (long)attempts);
-        YZCloseNativePlayer();
-        [self restoreCustomPlayerForMoreFlow:generation
-                                 presentMenu:YES attempts:0];
-        return;
-    }
-    if (attempts >= 60) {
-        [self failMoreFlow:generation
-                    reason:@"native menu never extractable"];
-        return;
-    }
-    __weak typeof(self) weakSelf = self;
-    dispatch_after(dispatch_time(DISPATCH_TIME_NOW,
-        (int64_t)(0.05 * NSEC_PER_SEC)),
-        dispatch_get_main_queue(), ^{
-        [weakSelf pollNativeMoreForFlow:generation
-                               attempts:attempts + 1];
-    });
-}
-
-- (void)handleMoreTap:(UIButton *)sender {
-    if (self.morePresentingCachedMenu) {
-        self.morePresentingCachedMenu = NO;
-        return;
-    }
-    if (self.moreFlowActive) return; // one flow at a time
-    NSInteger trackID = [self currentTrackID];
-    YZLog(@"more menu: tap track=%ld cached=%d cachedTrack=%ld",
-          (long)trackID, self.cachedMoreMenu != nil,
-          (long)self.cachedMoreMenuTrackID);
-    // Cached host menu for this track: present directly.
-    if (self.cachedMoreMenu &&
-        self.cachedMoreMenuTrackID == trackID && trackID != 0) {
-        [self presentCachedMoreMenuFromButton:sender];
-        return;
-    }
-    // Native view already mounted (landscape leftover etc.):
-    // harvest in place, no page round trip.
-    if ([self captureNativeMoreMenuIfAvailable]) {
-        [self presentCachedMoreMenuFromButton:sender];
-        return;
-    }
-    // Capture flow under an opaque snapshot cover. If the
-    // cover cannot be made, do nothing at all -- a tap with
-    // no menu beats a tap that throws the user home.
-    if (![self showMoreCover]) {
-        YZLog(@"more menu: cover unavailable, tap ignored");
-        return;
-    }
-    self.moreFlowActive = YES;
-    NSInteger generation = ++self.moreFlowGeneration;
-    // Watchdog: whatever happens, land back on the custom
-    // page. Generation-guarded so a finished flow is safe.
-    __weak typeof(self) weakSelf = self;
-    dispatch_after(dispatch_time(DISPATCH_TIME_NOW,
-        (int64_t)(8.0 * NSEC_PER_SEC)),
-        dispatch_get_main_queue(), ^{
-        __strong typeof(weakSelf) s = weakSelf;
-        if (s && s.moreFlowActive &&
-            generation == s.moreFlowGeneration)
-            [s failMoreFlow:generation reason:@"watchdog"];
-    });
-    // Dismiss ours FIRST (under the cover), only then open
-    // the native page: the v0.1.13 collision was opening
-    // native over our still-presented modal.
-    [self dismissPlayerAnimated:NO completion:^{
-        __strong typeof(weakSelf) s = weakSelf;
-        if (!s || generation != s.moreFlowGeneration) return;
-        YZLog(@"more menu: opening native page under cover "
-              @"setter=%d", YZOpenNativePlayer());
-        [s pollNativeMoreForFlow:generation attempts:0];
-    }];
-}
 
 // Native selected state for the queue button, synced with the
 // panel: icon full white + 0.16 backdrop while open, 0.65 and
