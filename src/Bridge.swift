@@ -191,31 +191,6 @@ private func boolValue(_ value: Any?) -> Bool {
         return found as AnyObject?
     }
 
-    /// Rhythm band levels from the host AudioSpectrum
-    /// (Core/Player/AudioSpectrum.swift): shared.store is a
-    /// SpectrumStore whose `levels` pointer holds 10 band
-    /// levels (4 track-list + 6 background), `liveFlag`
-    /// marks samples arriving. Returns [live, bg0...bg5],
-    /// [] when the shape is not recognised. The onset
-    /// mailbox is deliberately not taken: takeOnsets() is
-    /// destructive and belongs to the host fluid background.
-    @objc static func rhythmLevels(_ spectrum: AnyObject) -> [Double] {
-        guard let store = childValue(spectrum, "store"),
-              let levelsAny = childValue(store, "levels"),
-              let levels = levelsAny as? UnsafeMutablePointer<Float>
-        else { return [] }
-        var out: [Double] = [0]
-        if let liveAny = childValue(store, "liveFlag"),
-           let live = liveAny as? UnsafeMutablePointer<Int32> {
-            out[0] = live.pointee != 0 ? 1 : 0
-        }
-        for i in 4..<10 {
-            let v = Double(levels[i])
-            out.append(v.isFinite ? min(max(v, 0), 1) : 0)
-        }
-        return out
-    }
-
     @objc static func isPlaying(_ service: AnyObject) -> Bool {
         boolValue(childValue(service, "isPlaying"))
     }
