@@ -29,7 +29,7 @@
 #include <string.h>
 #include <stdint.h>
 
-static NSString *const kVersion = @"CodaSimpleTweak v0.1.6";
+static NSString *const kVersion = @"CodaSimpleTweak v0.1.7";
 static NSString *const kAutoplayDefaultsKey =
     @"CodaSimpleTweak.autoplayOnLaunch";
 static BOOL YZAutoplayEnabled(void) {
@@ -1228,6 +1228,7 @@ static void YZResolveNative(void) {
 @property (nonatomic, assign) NSTimeInterval precacheNotBefore;
 @property (nonatomic, strong) NSArray<NSDictionary *> *swipeNeighbors;
 @property (nonatomic, assign) BOOL swipeNoPrevious;
+@property (nonatomic, assign) BOOL swipeNoNext;
 @property (nonatomic, strong) NSMutableDictionary<NSString *, UIImage *> *coverCache;
 @property (nonatomic, strong) NSMutableDictionary<NSString *, UIImage *> *bgCache;
 // Neighbor precache is keyed by the neighbor rows themselves, not
@@ -4537,15 +4538,28 @@ static void YZResolveNative(void) {
 - (BOOL)liveHasNoPreviousTrack {
     id svc = YZPlayerService();
     if (!svc) return NO;
-    NSArray<NSDictionary *> *rows = [YZBridge neighborRows:svc];
-    return rows.count == 2 && rows[0].count == 0;
+    return [YZBridge hasNoPreviousTrack:svc];
+}
+
+/// Symmetric last-track check (user request): really no next
+/// track -- queue, play-next list and fmUpcoming all empty,
+/// not FM / Qishui feed, repeat-all not wrapping. The Bridge
+/// mirrors the host advance plan, so recommend-flow sources
+/// whose next song is only prepared after this one ends are
+/// never mistaken for the end of a fixed list.
+- (BOOL)liveHasNoNextTrack {
+    id svc = YZPlayerService();
+    if (!svc) return NO;
+    return [YZBridge hasNoNextTrack:svc];
 }
 
 - (void)handleCapsulePan:(UIPanGestureRecognizer *)pan {
     if (pan.state != UIGestureRecognizerStateEnded) return;
     CGPoint t = [pan translationInView:self.capsule];
     if (fabs(t.x) > 48 && fabs(t.x) > fabs(t.y) * 1.5) {
-        if (t.x < 0) YZNextTrack();
+        if (t.x < 0) {
+            if (![self liveHasNoNextTrack]) YZNextTrack();
+        }
         else if (![self liveHasNoPreviousTrack]) YZPreviousTrack();
     } else if (t.y < -40 && ![self isPlayerOpen]) {
         [self openPlayer];
@@ -5517,6 +5531,8 @@ static void YZResolveNative(void) {
         self.swipeEligible = start.y < height - 170;
         self.swipeNoPrevious = self.swipeEligible &&
             [self liveHasNoPreviousTrack];
+        self.swipeNoNext = self.swipeEligible &&
+            [self liveHasNoNextTrack];
         if (self.swipeEligible) {
             // Use the pair preloaded when this track started and
             // the host refreshed the upcoming list; do not read
@@ -5541,6 +5557,13 @@ static void YZResolveNative(void) {
             preview.hidden = YES;
             self.swipePreviewKey = nil;
             [self applySwipeOffset:MIN(dy * 0.3, 100) root:view];
+            return;
+        }
+        if (direction < 0 && self.swipeNoNext) {
+            // Last track: same rubber-band, no fake next page.
+            preview.hidden = YES;
+            self.swipePreviewKey = nil;
+            [self applySwipeOffset:MAX(dy * 0.3, -100) root:view];
             return;
         }
         [self prepareSwipePreview:direction root:view];
@@ -5578,6 +5601,11 @@ static void YZResolveNative(void) {
         (self.swipeNoPrevious || [self liveHasNoPreviousTrack])) {
         commit = NO;   // rebound: there is no previous track
         YZLog(@"swipe down rebound: no previous track");
+    }
+    if (commit && dy < 0 &&
+        (self.swipeNoNext || [self liveHasNoNextTrack])) {
+        commit = NO;   // rebound: already the last track
+        YZLog(@"swipe up rebound: no next track");
     }
     if (!commit) {
         [UIView animateWithDuration:0.4 delay:0
