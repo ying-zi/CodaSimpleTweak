@@ -29,7 +29,7 @@
 #include <string.h>
 #include <stdint.h>
 
-static NSString *const kVersion = @"CodaSimpleTweak v0.1.10";
+static NSString *const kVersion = @"CodaSimpleTweak v0.1.11";
 static NSString *const kAutoplayDefaultsKey =
     @"CodaSimpleTweak.autoplayOnLaunch";
 static BOOL YZAutoplayEnabled(void) {
@@ -522,27 +522,91 @@ static void YZLog(NSString *format, ...);
 /// (exact compensation, no jump) and the layout code's
 /// frame assignments keep their meaning. Preview copies
 /// the transform, so it shares pivot and pose exactly.
+/// v0.1.11: device verdict on v0.1.10 was "moves clearly
+/// now, but stiff -- not like native landscape, which flows
+/// like watercolour spreading, slow flow plus breathing".
+/// Root cause is the motion model: one rigid layer whose
+/// position/scale the band deviations pushed directly, so
+/// every beat shoved the whole picture. Native is a fluid:
+/// three texture layers rotating/drifting over each other
+/// with lens warp, and rhythm modulates FLOW SPEED and
+/// swell, not position -- the interior flows, the boundary
+/// stays. So v0.1.11 changes model, not amplitude: the bg
+/// image is stacked in three layers (base + two flow copies
+/// at different scale/alpha, counter-drifting around the
+/// same below-cover pivot), phases integrate a heavily
+/// smoothed energy-driven speed (beats accelerate the flow
+/// and deepen the breath; between beats inertia keeps it
+/// flowing, position never jumps a step per beat).
+/// Breathing attack/release are far softer than v0.1.10.
+/// Switch off hides the flow layers and resets identity:
+/// pixel-identical static background.
 static UIView *YZShadeForBackground(UIView *bg) {
     if (!bg) return nil;
     NSInteger tag = bg.tag == 8074 ? 8076 : 8002;
     return [bg.superview viewWithTag:tag];
+}
+/// Flow copies stacked inside the bg image view (v0.1.11):
+/// same image, own transform/alpha, clipped by the bg.
+/// Created lazily, hidden until the pose runs, so the
+/// static background (switch off) is pixel-identical.
+static NSArray<UIImageView *> *YZFlowLayers(UIView *bg) {
+    if (!bg) return @[];
+    NSMutableArray<UIImageView *> *layers =
+        [NSMutableArray arrayWithCapacity:2];
+    for (NSInteger tag = 8004; tag <= 8005; tag++) {
+        UIImageView *layer =
+            (UIImageView *)[bg viewWithTag:tag];
+        if (!layer) {
+            layer = [[UIImageView alloc] init];
+            layer.tag = tag;
+            layer.contentMode =
+                UIViewContentModeScaleAspectFill;
+            layer.clipsToBounds = YES;
+            layer.userInteractionEnabled = NO;
+            layer.hidden = YES;
+            layer.frame = bg.bounds;
+            layer.autoresizingMask =
+                UIViewAutoresizingFlexibleWidth |
+                UIViewAutoresizingFlexibleHeight;
+            [bg addSubview:layer];
+        }
+        UIImage *image = [(UIImageView *)bg image];
+        if (layer.image != image) layer.image = image;
+        [layers addObject:layer];
+    }
+    return layers;
 }
 static void YZResetDynamicBackground(UIView *bg) {
     if (!bg) return;
     [CATransaction begin];
     [CATransaction setDisableActions:YES];
     bg.layer.transform = CATransform3DIdentity;
+    for (UIImageView *layer in YZFlowLayers(bg)) {
+        layer.hidden = YES;
+        layer.layer.transform = CATransform3DIdentity;
+    }
     UIView *shade = YZShadeForBackground(bg);
     if (shade) shade.layer.opacity = 1;
     [CATransaction commit];
 }
-/// Preview in the exact same pose as the main page, so the
-/// swipe-commit handover does not jump.
+/// Preview in the exact same pose as the main page (all
+/// three layers), so the swipe-commit handover does not
+/// jump. Images stay each page's own; only pose copies.
 static void YZSyncDynamicBackground(UIView *dst, UIView *src) {
     if (!dst || !src || dst == src) return;
+    NSArray<UIImageView *> *dstFlow = YZFlowLayers(dst);
+    NSArray<UIImageView *> *srcFlow = YZFlowLayers(src);
     [CATransaction begin];
     [CATransaction setDisableActions:YES];
     dst.layer.transform = src.layer.transform;
+    for (NSUInteger i = 0;
+         i < dstFlow.count && i < srcFlow.count; i++) {
+        dstFlow[i].hidden = srcFlow[i].hidden;
+        dstFlow[i].alpha = srcFlow[i].alpha;
+        dstFlow[i].layer.transform =
+            srcFlow[i].layer.transform;
+    }
     UIView *dstShade = YZShadeForBackground(dst);
     UIView *srcShade = YZShadeForBackground(src);
     if (dstShade && srcShade)
@@ -550,18 +614,22 @@ static void YZSyncDynamicBackground(UIView *dst, UIView *src) {
     [CATransaction commit];
 }
 // Pose state (plugin is a singleton; main thread only).
+// Flow phases INTEGRATE a smoothed speed: rhythm changes
+// how fast the layers flow and how deep the breath is,
+// never where anything sits -- that is the difference
+// between flowing and shaking.
 static double gDynPhase, gDynEnv[6], gDynBand[6];
-static double gDynMean[6];
-static BOOL gDynMeanInit;
 static double gDynPulse, gDynPulseTarget, gDynPrevBass;
+static double gFlowEnergy, gFlowSpeed, gBreath;
+static double gFlowPhase[2];
 static BOOL gDynRhythmLogged;
-/// Advance the pose by dt and apply it to bg + its shade.
-/// levels: Bridge rhythm array [live, band0...band5] or nil.
+/// Advance the pose by dt and apply it to bg + flow layers
+/// + shade. levels: Bridge rhythm array
+/// [live, band0...band5] or nil.
 static void YZApplyDynamicPose(UIView *bg, double dt,
                                NSArray<NSNumber *> *levels) {
     if (!bg || dt <= 0) return;
     dt = MIN(dt, 0.1);
-    gDynPhase += dt;
     BOOL live = levels.count == 7 && levels[0].doubleValue > 0;
     if (live && !gDynRhythmLogged) {
         gDynRhythmLogged = YES;
@@ -574,7 +642,6 @@ static void YZApplyDynamicPose(UIView *bg, double dt,
         {0.32, 0.30, 0.34, 0.34, 0.26, 0.22};
     static const double settle[6] =
         {0.07, 0.07, 0.08, 0.08, 0.06, 0.06};
-    double total = 0;
     for (int i = 0; i < 6; i++) {
         double raw = live ? levels[i + 1].doubleValue : 0;
         double target = MAX(0, raw - 0.12) / 0.88;
@@ -583,68 +650,77 @@ static void YZApplyDynamicPose(UIView *bg, double dt,
             (1 - exp(-dt / c));
         gDynBand[i] += (gDynEnv[i] - gDynBand[i]) *
             (1 - exp(-dt / settle[i]));
-        total += gDynBand[i];
     }
-    // Slow per-band mean (tau ~2.5s): axes follow each
-    // band's deviation from its own recent level, so motion
-    // is centred and direction changes with the music
-    // instead of every beat pushing the same way.
-    if (live && !gDynMeanInit) {
-        gDynMeanInit = YES;
-        for (int i = 0; i < 6; i++) gDynMean[i] = gDynEnv[i];
-    }
-    double dev[6];
-    for (int i = 0; i < 6; i++) {
-        gDynMean[i] += (gDynEnv[i] - gDynMean[i]) *
-            (1 - exp(-dt / 2.5));
-        dev[i] = gDynBand[i] - gDynMean[i];
-    }
+    // Energy: heavily smoothed (attack ~0.7s, release
+    // ~1.6s) so a beat swells the flow over a phrase, not
+    // a frame. No rhythm data: gentle constant flow.
+    double energyTarget = live
+        ? gDynBand[0] * 0.35 + gDynBand[1] * 0.30 +
+          gDynBand[2] * 0.15 + gDynBand[3] * 0.10 +
+          gDynBand[4] * 0.06 + gDynBand[5] * 0.04
+        : 0.30;
+    double ec = energyTarget > gFlowEnergy ? 0.7 : 1.6;
+    gFlowEnergy += (energyTarget - gFlowEnergy) *
+        (1 - exp(-dt / ec));
+    // Flow speed multiplier, itself smoothed (tau ~0.8s):
+    // ballad ~0.7x, driving beat ~1.5x. Phases integrate
+    // speed, so velocity is continuous -- inertia between
+    // beats, no per-beat position step.
+    double speedTarget = 0.45 + gFlowEnergy * 1.35;
+    if (gFlowSpeed <= 0) gFlowSpeed = speedTarget;
+    gFlowSpeed += (speedTarget - gFlowSpeed) *
+        (1 - exp(-dt / 0.8));
+    gDynPhase += dt * (0.5 + 0.5 * gFlowSpeed);
+    gFlowPhase[0] += dt * gFlowSpeed * 2 * M_PI / 46;
+    gFlowPhase[1] -= dt * gFlowSpeed *
+        (0.75 + gDynBand[4] * 0.5) * 2 * M_PI / 63;
+    // Kick accent, softened hard vs v0.1.10 (target decay
+    // ~0.9s, pulse attack ~0.35s / release ~0.9s): it
+    // deepens the breath, it does not shove the picture.
     double bass = live ? levels[1].doubleValue : 0;
     double onset = live
         ? MIN(1, MAX(0, bass - gDynPrevBass) * 3.0) : 0;
     gDynPrevBass = bass;
     gDynPulseTarget = MAX(onset,
-        gDynPulseTarget * exp(-dt / 0.23));
-    double pc = gDynPulseTarget > gDynPulse ? 0.05 : 0.08;
+        gDynPulseTarget * exp(-dt / 0.9));
+    double pc = gDynPulseTarget > gDynPulse ? 0.35 : 0.9;
     gDynPulse += (gDynPulseTarget - gDynPulse) *
         (1 - exp(-dt / pc));
+    // Breath depth from low bands, attack ~0.45s /
+    // release ~1.1s: swell rises and settles like a lung,
+    // not a drum skin.
     double lowSwell = gDynBand[0] * 0.6 + gDynBand[1] * 0.4;
+    double bc = lowSwell > gBreath ? 0.45 : 1.1;
+    gBreath += (lowSwell - gBreath) * (1 - exp(-dt / bc));
     double t = gDynPhase;
     double W = bg.bounds.size.width > 0
         ? bg.bounds.size.width : 393;
     double H = bg.bounds.size.height > 0
         ? bg.bounds.size.height : 852;
-    // Breathing scale: kick/bass swell + kick accent.
-    // Beat swing is typically 0.05-0.12 of scale -- a swell
-    // that rises and settles, not a shake.
-    double scale = 1.56 + 0.05 * sin(t * 2 * M_PI / 28)
-        + lowSwell * 0.10 + gDynPulse * 0.08;
-    // Left-right: low-mid deviation, presence assisting.
-    // Up-down: voice deviation, bass assisting. Slow drift
-    // stays underneath at smaller amplitude so it never
-    // fights the rhythm axes. Totals are clamped to the
-    // coverage budget (see header comment).
-    double driftX = 0.060 * W * sin(t * 2 * M_PI / 22 + 1.3)
-        + dev[2] * 0.30 * W + dev[4] * 0.10 * W;
-    driftX = MIN(0.13 * W, MAX(-0.13 * W, driftX));
-    double driftY = 0.028 * H * sin(t * 2 * M_PI / 26 + 4.0)
-        + dev[3] * 0.11 * H + dev[1] * 0.04 * H;
-    driftY = MIN(0.045 * H, MAX(-0.045 * H, driftY));
-    // Tilt: presence/air deviation over a slow base sway.
-    double tilt = 0.030 * sin(t * 2 * M_PI / 34 + 2.1)
-        + dev[4] * 0.07 + dev[5] * 0.09;
-    tilt = MIN(0.063, MAX(-0.063, tilt));
-    // Shade lift is gentler than v0.1.9: brightness pulsing
-    // alone read as vertical flicker in the visible strip.
+    // Base layer: slow orbit + breathing scale. Amplitudes
+    // are smaller than v0.1.10 (the flow layers carry the
+    // visible motion now); min scale ~1.43 with |x|<=6%W,
+    // |y|<=3%H, |tilt|<=2.3deg keeps every corner covered
+    // with more margin than v0.1.10's verified budget.
+    double scale = 1.47 + 0.035 * sin(t * 2 * M_PI / 34)
+        + gBreath * 0.055 + gDynPulse * 0.025;
+    double driftX = 0.035 * W * sin(t * 2 * M_PI / 38 + 1.3)
+        + 0.018 * W * sin(gFlowPhase[0]);
+    driftX = MIN(0.06 * W, MAX(-0.06 * W, driftX));
+    double driftY = 0.016 * H * sin(t * 2 * M_PI / 44 + 4.0)
+        + 0.010 * H * cos(gFlowPhase[1]);
+    driftY = MIN(0.03 * H, MAX(-0.03 * H, driftY));
+    double tilt = 0.022 * sin(t * 2 * M_PI / 52 + 2.1)
+        + 0.012 * sin(gFlowPhase[0] * 0.7);
+    tilt = MIN(0.04, MAX(-0.04, tilt));
+    // Shade lift follows energy, not the beat edge.
     double shadeOpacity = live
-        ? MIN(0.96, MAX(0.78,
-            0.94 - gDynPulse * 0.06 - gDynBand[4] * 0.05
-            - gDynBand[5] * 0.03))
-        : 0.89 + 0.11 * sin(t * 2 * M_PI / 18);
+        ? MIN(0.96, MAX(0.84, 0.95 - gFlowEnergy * 0.09))
+        : 0.92 + 0.06 * sin(t * 2 * M_PI / 26);
     // Pivot: centre of the region below the cover's actual
     // bottom edge (full-lyrics / panel: cover hidden, fall
-    // back to screen centre). Breathing and tilt turn
-    // around what the user can actually see.
+    // back to screen centre). All three layers flow around
+    // what the user can actually see.
     double pivotY = 0;
     UIView *cover = bg.tag == 8000
         ? [bg.superview viewWithTag:8010] : nil;
@@ -654,6 +730,18 @@ static void YZApplyDynamicPose(UIView *bg, double dt,
         if (visTop > 0 && visTop < H)
             pivotY = (visTop + H) / 2 - H / 2;
     }
+    // Flow layers: counter-drifting copies at larger scale
+    // and partial alpha. Relative motion against the base
+    // (and each other) is the internal flow -- colour
+    // patches spread and merge like watercolour instead of
+    // the whole picture translating. Scales keep each
+    // layer covering the bg at full rotation+drift, so no
+    // image edge ever enters the visible area.
+    static const double flowScale[2] = {1.26, 1.34};
+    static const double flowAlpha[2] = {0.36, 0.24};
+    NSArray<UIImageView *> *flow = YZFlowLayers(bg);
+    [CATransaction begin];
+    [CATransaction setDisableActions:YES];
     CATransform3D pose =
         CATransform3DMakeTranslation(0, -pivotY, 0);
     pose = CATransform3DConcat(pose,
@@ -664,9 +752,32 @@ static void YZApplyDynamicPose(UIView *bg, double dt,
         CATransform3DMakeTranslation(0, pivotY, 0));
     pose = CATransform3DConcat(pose,
         CATransform3DMakeTranslation(driftX, driftY, 0));
-    [CATransaction begin];
-    [CATransaction setDisableActions:YES];
     bg.layer.transform = pose;
+    for (NSUInteger i = 0; i < flow.count; i++) {
+        double ph = gFlowPhase[i];
+        double ls = flowScale[i] +
+            0.03 * sin(ph * 0.83 + (i ? 2.0 : 1.0)) +
+            gBreath * (i ? 0.03 : 0.02);
+        double rot = (i ? 0.075 : 0.055) *
+            sin(ph + (i ? 2.0 : 0.0));
+        double lx = (i ? 0.040 : 0.032) * W *
+            cos(ph + (i ? 1.7 : 0.0));
+        double ly = (i ? 0.024 : 0.020) * H *
+            sin(ph + (i ? 1.7 : 0.0));
+        CATransform3D lp =
+            CATransform3DMakeTranslation(0, -pivotY, 0);
+        lp = CATransform3DConcat(lp,
+            CATransform3DMakeScale(ls, ls, 1));
+        lp = CATransform3DConcat(lp,
+            CATransform3DMakeRotation(rot, 0, 0, 1));
+        lp = CATransform3DConcat(lp,
+            CATransform3DMakeTranslation(0, pivotY, 0));
+        lp = CATransform3DConcat(lp,
+            CATransform3DMakeTranslation(lx, ly, 0));
+        flow[i].hidden = NO;
+        flow[i].alpha = flowAlpha[i];
+        flow[i].layer.transform = lp;
+    }
     UIView *shade = YZShadeForBackground(bg);
     if (shade) shade.layer.opacity = shadeOpacity;
     [CATransaction commit];
