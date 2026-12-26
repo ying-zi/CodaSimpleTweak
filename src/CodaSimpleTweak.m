@@ -29,7 +29,7 @@
 #include <string.h>
 #include <stdint.h>
 
-static NSString *const kVersion = @"CodaSimpleTweak v0.1.8";
+static NSString *const kVersion = @"CodaSimpleTweak v0.1.9";
 static NSString *const kAutoplayDefaultsKey =
     @"CodaSimpleTweak.autoplayOnLaunch";
 static BOOL YZAutoplayEnabled(void) {
@@ -452,118 +452,139 @@ static void YZSetSkeletonPulse(UIView *view, BOOL on) {
     }
 }
 
-/// Dynamic-background drift (v0.1.8). Magnitudes are scaled
-/// down from the host fluid background (NowPlayingFluid-
-/// Background.swift, upstream Wow-CaiCai/Coda): there the
-/// softened cover motif drifts +-8.5% / +-5.5% of the short
-/// side with ~16s / ~20s periods and tilts +-6.3 degrees over
-/// ~22s, over continuously rotating cover layers, at a 30fps
-/// cap, only while playing and visible; paused, the flow
-/// clock holds its place. Here one layer carries the whole
-/// background, so the same feel at gentler amplitude: scale
-/// 1.16<->1.24 (18s), drift +-12pt / +-9pt (16s / 21s),
-/// rotation +-1.6 degrees (24s), all autoreversing ease-in-
-/// out with staggered phases so the pose never repeats on a
-/// short cycle. Minimum scale 1.16 leaves >=30pt of overscan
-/// on every side even at full drift + rotation, so no edge
-/// can show at the screen borders or under the top strip.
-/// The cover, top extension, material blur and shade above
-/// stay put; only the blurred background image moves.
-static NSArray<NSString *> *YZDynamicBackgroundKeys(void) {
-    return @[@"yzDynScale", @"yzDynDriftX",
-             @"yzDynDriftY", @"yzDynRotate"];
+static void YZLog(NSString *format, ...);
+
+/// Dynamic background (v0.1.8 route A; v0.1.9 rhythm).
+/// Device verdict on v0.1.8 was "not moving", and the user
+/// named why: the native landscape fluid background pulses
+/// WITH THE MUSIC. Host chain (NowPlayingFluidBackground /
+/// AudioSpectrum, upstream source): the audio thread FFTs
+/// decoded PCM (~12ms hop), publishes 6 background band
+/// levels (kick/bass/low-mid/voice/presence/air, 0...1,
+/// adaptive dB windows) plus bass/melody onset peaks; the
+/// fluid view reads them at 30fps, smooths each band
+/// (rise ~0.06s, fall ~0.3s, settle ~0.07s) and maps low
+/// bands + kick pulse to zoom/swell, flow speed and lens
+/// warp. v0.1.8 instead drifted +-12pt/16s (~1.5pt/s)
+/// UNDER an ultra-thin-material blur plus a 0.55-alpha
+/// tint shade, with the immersive cover hiding the upper
+/// two thirds: below the eye's threshold in the visible
+/// lower strip. No freeze/switch bug was found (default
+/// on, playing/visibility gates read correctly, nothing
+/// removes the animations); it was magnitude + no rhythm.
+///
+/// v0.1.9 drives the pose from one 30fps display link
+/// (host parity): host-magnitude slow drift as the base
+/// (scale 1.28<->1.44, drift +-30/+-24pt, tilt +-3deg;
+/// minimum scale covers every corner at full drift+tilt,
+/// checked at 375/393/402pt widths) plus a rhythm pulse
+/// read from the host's own AudioSpectrum band levels via
+/// Bridge Mirror (store.levels[4..9]; the destructive
+/// onset mailbox is NOT taken, so the host landscape
+/// background keeps its peaks -- kick accent is derived
+/// from the bass level's rise instead). Smoothing mirrors
+/// the host constants, so the swell lands over 2-3 frames
+/// and settles within the beat, never one-frame jitter.
+/// Low swell + pulse add scale and lift the tint shade
+/// (brighter on the beat) in the visible strip. If the
+/// spectrum is unavailable or not live, the pose falls
+/// back to the visible drift + shade breathing -- never a
+/// fake fixed-BPM pulse. Pause / other page / landscape /
+/// backgrounded stop the link and freeze the pose; switch
+/// off resets to the exact static background.
+static UIView *YZShadeForBackground(UIView *bg) {
+    if (!bg) return nil;
+    NSInteger tag = bg.tag == 8074 ? 8076 : 8002;
+    return [bg.superview viewWithTag:tag];
 }
-static void YZRemoveDynamicBackground(UIView *bg) {
+static void YZResetDynamicBackground(UIView *bg) {
     if (!bg) return;
-    for (NSString *key in YZDynamicBackgroundKeys())
-        [bg.layer removeAnimationForKey:key];
-    // Restore the layer clock: a frozen (paused) layer must
-    // not stay frozen once the animation is gone, or later
-    // transitions on this layer would never progress.
-    bg.layer.speed = 1;
-    bg.layer.timeOffset = 0;
-    bg.layer.beginTime = 0;
+    [CATransaction begin];
+    [CATransaction setDisableActions:YES];
+    bg.layer.transform = CATransform3DIdentity;
+    UIView *shade = YZShadeForBackground(bg);
+    if (shade) shade.layer.opacity = 1;
+    [CATransaction commit];
 }
-static void YZAddDynamicBackground(UIView *bg) {
-    if (!bg ||
-        [bg.layer animationForKey:@"yzDynScale"]) return;
-    CFTimeInterval now = CACurrentMediaTime();
-    void (^add)(NSString *, NSString *,
-                double, double, double, double) =
-        ^(NSString *key, NSString *path,
-          double from, double to,
-          double duration, double offset) {
-        CABasicAnimation *anim = [CABasicAnimation
-            animationWithKeyPath:path];
-        anim.fromValue = @(from);
-        anim.toValue = @(to);
-        anim.duration = duration;
-        anim.autoreverses = YES;
-        anim.repeatCount = HUGE_VALF;
-        anim.removedOnCompletion = NO;
-        anim.fillMode = kCAFillModeBoth;
-        anim.timingFunction = [CAMediaTimingFunction
-            functionWithName:kCAMediaTimingFunctionEaseInEaseOut];
-        // Staggered phase: start mid-swing, not at an extreme.
-        anim.beginTime = now - offset;
-        [bg.layer addAnimation:anim forKey:key];
-    };
-    add(@"yzDynScale", @"transform.scale", 1.16, 1.24, 18, 4.5);
-    add(@"yzDynDriftX", @"transform.translation.x", -12, 12, 16, 0);
-    add(@"yzDynDriftY", @"transform.translation.y", 9, -9, 21, 10.5);
-    add(@"yzDynRotate", @"transform.rotation.z",
-        -0.028, 0.028, 24, 6);
-}
-/// Freeze / resume a layer clock in place (host parity:
-/// paused, the flow holds its position instead of snapping
-/// back to rest). Affects every animation on the layer;
-/// the background layers carry no other animation.
-static void YZFreezeLayerTime(CALayer *layer) {
-    if (!layer || layer.speed == 0) return;
-    layer.timeOffset =
-        [layer convertTime:CACurrentMediaTime() fromLayer:nil];
-    layer.speed = 0;
-}
-static void YZResumeLayerTime(CALayer *layer) {
-    if (!layer || layer.speed != 0) return;
-    CFTimeInterval paused = layer.timeOffset;
-    layer.speed = 1;
-    layer.timeOffset = 0;
-    layer.beginTime = 0;
-    layer.beginTime =
-        [layer convertTime:CACurrentMediaTime() fromLayer:nil]
-        - paused;
-}
-/// Give the swipe preview background the exact same drift
-/// pose as the main background (same animations, same layer
-/// clock), so preview -> main at swipe commit does not jump.
-/// Both layers sit under ancestors with an unmodified clock
-/// (the page container only translates), so copying the
-/// timing values copies the phase.
+/// Preview in the exact same pose as the main page, so the
+/// swipe-commit handover does not jump.
 static void YZSyncDynamicBackground(UIView *dst, UIView *src) {
     if (!dst || !src || dst == src) return;
-    CAAnimation *srcAnim =
-        [src.layer animationForKey:@"yzDynScale"];
-    if (!srcAnim) {
-        if ([dst.layer animationForKey:@"yzDynScale"])
-            YZRemoveDynamicBackground(dst);
-        return;
+    [CATransaction begin];
+    [CATransaction setDisableActions:YES];
+    dst.layer.transform = src.layer.transform;
+    UIView *dstShade = YZShadeForBackground(dst);
+    UIView *srcShade = YZShadeForBackground(src);
+    if (dstShade && srcShade)
+        dstShade.layer.opacity = srcShade.layer.opacity;
+    [CATransaction commit];
+}
+// Pose state (plugin is a singleton; main thread only).
+static double gDynPhase, gDynEnv[6], gDynBand[6];
+static double gDynPulse, gDynPulseTarget, gDynPrevBass;
+static BOOL gDynRhythmLogged;
+/// Advance the pose by dt and apply it to bg + its shade.
+/// levels: Bridge rhythm array [live, band0...band5] or nil.
+static void YZApplyDynamicPose(UIView *bg, double dt,
+                               NSArray<NSNumber *> *levels) {
+    if (!bg || dt <= 0) return;
+    dt = MIN(dt, 0.1);
+    gDynPhase += dt;
+    BOOL live = levels.count == 7 && levels[0].doubleValue > 0;
+    if (live && !gDynRhythmLogged) {
+        gDynRhythmLogged = YES;
+        YZLog(@"dynamic bg: rhythm live b0=%.2f b1=%.2f",
+              levels[1].doubleValue, levels[2].doubleValue);
     }
-    CAAnimation *dstAnim =
-        [dst.layer animationForKey:@"yzDynScale"];
-    if (!dstAnim ||
-        fabs(dstAnim.beginTime - srcAnim.beginTime) > 0.001) {
-        for (NSString *key in YZDynamicBackgroundKeys()) {
-            CAAnimation *anim =
-                [src.layer animationForKey:key];
-            if (anim)
-                [dst.layer addAnimation:[anim copy]
-                                 forKey:key];
-        }
+    static const double rise[6] =
+        {0.06, 0.06, 0.07, 0.07, 0.05, 0.05};
+    static const double fall[6] =
+        {0.32, 0.30, 0.34, 0.34, 0.26, 0.22};
+    static const double settle[6] =
+        {0.07, 0.07, 0.08, 0.08, 0.06, 0.06};
+    double total = 0;
+    for (int i = 0; i < 6; i++) {
+        double raw = live ? levels[i + 1].doubleValue : 0;
+        double target = MAX(0, raw - 0.12) / 0.88;
+        double c = target > gDynEnv[i] ? rise[i] : fall[i];
+        gDynEnv[i] += (target - gDynEnv[i]) *
+            (1 - exp(-dt / c));
+        gDynBand[i] += (gDynEnv[i] - gDynBand[i]) *
+            (1 - exp(-dt / settle[i]));
+        total += gDynBand[i];
     }
-    dst.layer.speed = src.layer.speed;
-    dst.layer.timeOffset = src.layer.timeOffset;
-    dst.layer.beginTime = src.layer.beginTime;
+    double bass = live ? levels[1].doubleValue : 0;
+    double onset = live
+        ? MIN(1, MAX(0, bass - gDynPrevBass) * 3.0) : 0;
+    gDynPrevBass = bass;
+    gDynPulseTarget = MAX(onset,
+        gDynPulseTarget * exp(-dt / 0.23));
+    double pc = gDynPulseTarget > gDynPulse ? 0.05 : 0.08;
+    gDynPulse += (gDynPulseTarget - gDynPulse) *
+        (1 - exp(-dt / pc));
+    double lowSwell = gDynBand[0] * 0.6 + gDynBand[1] * 0.4;
+    double t = gDynPhase;
+    double scale = 1.36 + 0.08 * sin(t * 2 * M_PI / 28)
+        + lowSwell * 0.055 + gDynPulse * 0.045;
+    double driftX = 30 * sin(t * 2 * M_PI / 22 + 1.3);
+    double driftY = 24 * sin(t * 2 * M_PI / 26 + 4.0)
+        + gDynPulse * 4;
+    double tilt = 0.052 * sin(t * 2 * M_PI / 34 + 2.1);
+    double shadeOpacity = live
+        ? MIN(0.95, MAX(0.66,
+            0.92 - lowSwell * 0.16 - gDynPulse * 0.10))
+        : 0.89 + 0.11 * sin(t * 2 * M_PI / 18);
+    CATransform3D pose = CATransform3DMakeScale(scale, scale, 1);
+    pose = CATransform3DConcat(pose,
+        CATransform3DMakeRotation(tilt, 0, 0, 1));
+    pose = CATransform3DConcat(pose,
+        CATransform3DMakeTranslation(driftX, driftY, 0));
+    [CATransaction begin];
+    [CATransaction setDisableActions:YES];
+    bg.layer.transform = pose;
+    UIView *shade = YZShadeForBackground(bg);
+    if (shade) shade.layer.opacity = shadeOpacity;
+    [CATransaction commit];
 }
 
 #pragma mark - Karaoke label (progress-bar wipe)
@@ -915,7 +936,8 @@ static uintptr_t YZLookupSymbolShapeLogged(const char *prefix,
 #pragma mark - PlayerService bridge
 
 static uintptr_t gSharedStorage, gToggle, gPrevious, gNext, gSeek, gMetadata,
-    gShowNowPlayingSetter, gLyricsCursorTime;
+    gShowNowPlayingSetter, gLyricsCursorTime,
+    gSpectrumStorage, gSpectrumMetadata;
 static BOOL gBridgeResolved;
 
 static void YZResolveBridge(void) {
@@ -942,6 +964,15 @@ static void YZResolveBridge(void) {
             "_$s8CodaCore12LyricsCursorC", "12playbackTime",
             "Sdvg", "lyricsCursor.playbackTime");
     }
+    // AudioSpectrum.shared (Core/Player/AudioSpectrum.swift:
+    // @MainActor final class, static let shared, band levels
+    // in store.levels). Same storage+metadata shape as
+    // PlayerService.shared; validated before every read, and
+    // absence only disables the rhythm pulse (drift remains).
+    gSpectrumStorage = YZLookupSymbol(
+        "_$s8CodaCore13AudioSpectrumC6sharedACvpZ");
+    gSpectrumMetadata = YZLookupSymbol(
+        "_$s8CodaCore13AudioSpectrumCMa");
 }
 
 static id YZPlayerService(void) {
@@ -956,6 +987,21 @@ static id YZPlayerService(void) {
     if (!expected) return nil;
     if (*(void **)p != expected && *(void **)(p + 8) != expected) return nil;
     return svc;
+}
+
+static id YZAudioSpectrum(void) {
+    YZResolveBridge();
+    if (!gSpectrumStorage || !gSpectrumMetadata) return nil;
+    id spec = (__bridge id)(*(void **)gSpectrumStorage);
+    if (!spec) return nil;
+    uintptr_t p = (uintptr_t)spec;
+    if ((p & 0xF) != 0 || p < 0x100000000ULL) return nil;
+    typedef void *(*MetadataFn)(long);
+    void *expected = ((MetadataFn)gSpectrumMetadata)(0);
+    if (!expected) return nil;
+    if (*(void **)p != expected && *(void **)(p + 8) != expected)
+        return nil;
+    return spec;
 }
 
 static BOOL YZCallVoid(uintptr_t fn) {
@@ -1014,6 +1060,7 @@ static BOOL YZSeekTo(double seconds) {
 + (NSArray<NSDictionary *> *)neighborRows:(id)service;
 + (BOOL)hasNoNextTrack:(id)service;
 + (BOOL)hasNoPreviousTrack:(id)service;
++ (NSArray<NSNumber *> *)rhythmLevels:(id)spectrum;
 @end
 
 static uintptr_t gJumpUpcoming, gRemoveUpcoming;
@@ -1427,11 +1474,14 @@ static void YZResolveNative(void) {
 @property (nonatomic, strong) UIImage *tintSourceImage;
 @property (nonatomic, strong) UIImage *pendingBackground;
 @property (nonatomic, assign) NSTimeInterval pendingUntil;
+@property (nonatomic, strong) CADisplayLink *dynLink;
+@property (nonatomic, assign) NSTimeInterval dynLastStamp;
 @property (nonatomic, strong) MPMediaItemArtwork *pendingOldArtwork;
 + (instancetype)shared;
 - (void)install;
 - (void)tick;
 - (void)updateDynamicBackground;
+- (void)dynamicBackgroundStep:(CADisplayLink *)link;
 - (void)willTransitionToSize:(CGSize)size coordinator:(id)coordinator;
 - (BOOL)handleInterceptedGeometry:(id)preferences;
 - (void)noteNowPlayingWrite:(NSDictionary *)info;
@@ -6046,12 +6096,11 @@ static void YZResolveNative(void) {
         // background in over the old (host fluid background
         // blends covers over 0.6s) while the drift phase runs
         // on uninterrupted -- no restart, no black frame.
-        // Skipped while frozen (paused): a transition on a
-        // stopped layer clock would never progress. The
+        // Skipped while paused (link stopped, pose frozen):
+        // the host blends only while its flow runs. The
         // swipe-commit swap sets the identical preview image
         // before refresh, so it never fades here.
-        if (hadImage && bg.layer.speed != 0 &&
-            [bg.layer animationForKey:@"yzDynScale"]) {
+        if (hadImage && self.dynLink) {
             CATransition *fade = [CATransition animation];
             fade.type = kCATransitionFade;
             fade.duration = 0.6;
@@ -6298,7 +6347,7 @@ static void YZResolveNative(void) {
 /// host fluid background's running condition: animate only
 /// while playing, visible on the portrait player page, app
 /// active, Reduce Motion off. Paused / other page /
-/// landscape / backgrounded: freeze in place (phase kept,
+/// landscape / backgrounded: link stops, pose frozen (
 /// no rendering cost). Switch off / Reduce Motion / no
 /// cover yet: remove outright, back to the exact static
 /// background. Idempotent; called from tick (0.5s),
@@ -6312,38 +6361,56 @@ static void YZResolveNative(void) {
     BOOL enabled = YZDynamicBackgroundEnabled() &&
         !UIAccessibilityIsReduceMotionEnabled();
     if (!enabled || !bg.image) {
-        if ([bg.layer animationForKey:@"yzDynScale"])
-            YZRemoveDynamicBackground(bg);
-        if (previewBg &&
-            [previewBg.layer animationForKey:@"yzDynScale"])
-            YZRemoveDynamicBackground(previewBg);
+        [self.dynLink invalidate];
+        self.dynLink = nil;
+        YZResetDynamicBackground(bg);
+        if (previewBg) YZResetDynamicBackground(previewBg);
         return;
     }
     BOOL visible = [self isPlayerOpen] &&
         !self.manualLandscape && !self.manualExiting &&
         UIApplication.sharedApplication.applicationState ==
             UIApplicationStateActive;
-    if (!visible) {
-        // Freeze only a layer that actually carries the
-        // drift: freezing an empty layer clock would leave
-        // speed 0 / a stale timeOffset that the first real
-        // animation would then be timed against.
-        if ([bg.layer animationForKey:@"yzDynScale"])
-            YZFreezeLayerTime(bg.layer);
-        if (previewBg &&
-            [previewBg.layer animationForKey:@"yzDynScale"])
-            YZFreezeLayerTime(previewBg.layer);
-        return;
-    }
-    YZAddDynamicBackground(bg);
     id svc = YZPlayerService();
     BOOL playing = svc ? [YZBridge isPlaying:svc]
                        : [self isPlaying];
-    if (playing) YZResumeLayerTime(bg.layer);
-    else YZFreezeLayerTime(bg.layer);
-    // Keep a visible preview in the same pose; a hidden one
-    // is re-synced when the next swipe builds it.
+    if (!visible || !playing) {
+        // Freeze the pose in place (phase and rhythm state
+        // kept, zero rendering cost); resume continues it.
+        [self.dynLink invalidate];
+        self.dynLink = nil;
+        return;
+    }
+    if (!self.dynLink) {
+        CADisplayLink *link = [CADisplayLink
+            displayLinkWithTarget:self
+            selector:@selector(dynamicBackgroundStep:)];
+        link.preferredFramesPerSecond = 30;
+        [link addToRunLoop:NSRunLoop.mainRunLoop
+                   forMode:NSRunLoopCommonModes];
+        self.dynLink = link;
+        self.dynLastStamp = 0;
+    }
     UIView *preview = [root viewWithTag:8070];
+    if (previewBg && preview && !preview.hidden)
+        YZSyncDynamicBackground(previewBg, bg);
+}
+
+- (void)dynamicBackgroundStep:(CADisplayLink *)link {
+    UIView *root = self.playerVC.view;
+    UIImageView *bg = [root viewWithTag:8000];
+    if (!bg) return;
+    double now = link.timestamp;
+    double dt = self.dynLastStamp > 0
+        ? now - self.dynLastStamp : 1.0 / 30;
+    self.dynLastStamp = now;
+    if (dt < 1.0 / 32) return;
+    id spec = YZAudioSpectrum();
+    NSArray<NSNumber *> *levels =
+        spec ? [YZBridge rhythmLevels:spec] : nil;
+    YZApplyDynamicPose(bg, dt, levels);
+    UIView *preview = [root viewWithTag:8070];
+    UIImageView *previewBg = [root viewWithTag:8074];
     if (previewBg && preview && !preview.hidden)
         YZSyncDynamicBackground(previewBg, bg);
 }
