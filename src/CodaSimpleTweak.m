@@ -29,7 +29,7 @@
 #include <string.h>
 #include <stdint.h>
 
-static NSString *const kVersion = @"CodaSimpleTweak v0.1.9";
+static NSString *const kVersion = @"CodaSimpleTweak v0.1.10";
 static NSString *const kAutoplayDefaultsKey =
     @"CodaSimpleTweak.autoplayOnLaunch";
 static BOOL YZAutoplayEnabled(void) {
@@ -492,6 +492,26 @@ static void YZLog(NSString *format, ...);
 /// fake fixed-BPM pulse. Pause / other page / landscape /
 /// backgrounded stop the link and freeze the pose; switch
 /// off resets to the exact static background.
+///
+/// v0.1.10: device verdict on v0.1.9 was "moves, but only
+/// shakes up-down; native is breathing -- left-right one
+/// moment, up-down the next, swelling and shrinking".
+/// Source evidence: rhythm mapped ONLY to scale (low swell
+/// + pulse), a +4pt vertical pulse offset and shade
+/// opacity; X drift and tilt were pure 22-34s sine. In the
+/// visible strip below the cover, centre-anchored scaling
+/// reads mostly as vertical feature motion, so the beat
+/// collapsed to one axis. Fix is multi-axis band mapping
+/// (deviation from a slow per-band mean, so each axis is
+/// centred and direction follows which band is active):
+/// kick/bass -> breathing scale, low-mid (+presence) ->
+/// left-right, voice (+bass) -> up-down, presence/air ->
+/// tilt + shade lift. Amplitudes are screen fractions
+/// (host drift is +-8.5%/+-5.5%, tilt +-6.3deg across
+/// three layers; one layer here, so tilt is capped lower
+/// and base scale raised to keep corners covered: min
+/// scale 1.44, |x|<=13%W, |y|<=4.5%H, |tilt|<=3.6deg
+/// leaves positive margin at 375/393/402/430pt widths).
 static UIView *YZShadeForBackground(UIView *bg) {
     if (!bg) return nil;
     NSInteger tag = bg.tag == 8074 ? 8076 : 8002;
@@ -521,6 +541,8 @@ static void YZSyncDynamicBackground(UIView *dst, UIView *src) {
 }
 // Pose state (plugin is a singleton; main thread only).
 static double gDynPhase, gDynEnv[6], gDynBand[6];
+static double gDynMean[6];
+static BOOL gDynMeanInit;
 static double gDynPulse, gDynPulseTarget, gDynPrevBass;
 static BOOL gDynRhythmLogged;
 /// Advance the pose by dt and apply it to bg + its shade.
@@ -553,6 +575,20 @@ static void YZApplyDynamicPose(UIView *bg, double dt,
             (1 - exp(-dt / settle[i]));
         total += gDynBand[i];
     }
+    // Slow per-band mean (tau ~2.5s): axes follow each
+    // band's deviation from its own recent level, so motion
+    // is centred and direction changes with the music
+    // instead of every beat pushing the same way.
+    if (live && !gDynMeanInit) {
+        gDynMeanInit = YES;
+        for (int i = 0; i < 6; i++) gDynMean[i] = gDynEnv[i];
+    }
+    double dev[6];
+    for (int i = 0; i < 6; i++) {
+        gDynMean[i] += (gDynEnv[i] - gDynMean[i]) *
+            (1 - exp(-dt / 2.5));
+        dev[i] = gDynBand[i] - gDynMean[i];
+    }
     double bass = live ? levels[1].doubleValue : 0;
     double onset = live
         ? MIN(1, MAX(0, bass - gDynPrevBass) * 3.0) : 0;
@@ -564,15 +600,36 @@ static void YZApplyDynamicPose(UIView *bg, double dt,
         (1 - exp(-dt / pc));
     double lowSwell = gDynBand[0] * 0.6 + gDynBand[1] * 0.4;
     double t = gDynPhase;
-    double scale = 1.36 + 0.08 * sin(t * 2 * M_PI / 28)
-        + lowSwell * 0.055 + gDynPulse * 0.045;
-    double driftX = 30 * sin(t * 2 * M_PI / 22 + 1.3);
-    double driftY = 24 * sin(t * 2 * M_PI / 26 + 4.0)
-        + gDynPulse * 4;
-    double tilt = 0.052 * sin(t * 2 * M_PI / 34 + 2.1);
+    double W = bg.bounds.size.width > 0
+        ? bg.bounds.size.width : 393;
+    double H = bg.bounds.size.height > 0
+        ? bg.bounds.size.height : 852;
+    // Breathing scale: kick/bass swell + kick accent.
+    // Beat swing is typically 0.05-0.12 of scale -- a swell
+    // that rises and settles, not a shake.
+    double scale = 1.49 + 0.05 * sin(t * 2 * M_PI / 28)
+        + lowSwell * 0.10 + gDynPulse * 0.08;
+    // Left-right: low-mid deviation, presence assisting.
+    // Up-down: voice deviation, bass assisting. Slow drift
+    // stays underneath at smaller amplitude so it never
+    // fights the rhythm axes. Totals are clamped to the
+    // coverage budget (see header comment).
+    double driftX = 0.060 * W * sin(t * 2 * M_PI / 22 + 1.3)
+        + dev[2] * 0.30 * W + dev[4] * 0.10 * W;
+    driftX = MIN(0.13 * W, MAX(-0.13 * W, driftX));
+    double driftY = 0.028 * H * sin(t * 2 * M_PI / 26 + 4.0)
+        + dev[3] * 0.11 * H + dev[1] * 0.04 * H;
+    driftY = MIN(0.045 * H, MAX(-0.045 * H, driftY));
+    // Tilt: presence/air deviation over a slow base sway.
+    double tilt = 0.030 * sin(t * 2 * M_PI / 34 + 2.1)
+        + dev[4] * 0.07 + dev[5] * 0.09;
+    tilt = MIN(0.063, MAX(-0.063, tilt));
+    // Shade lift is gentler than v0.1.9: brightness pulsing
+    // alone read as vertical flicker in the visible strip.
     double shadeOpacity = live
-        ? MIN(0.95, MAX(0.66,
-            0.92 - lowSwell * 0.16 - gDynPulse * 0.10))
+        ? MIN(0.96, MAX(0.78,
+            0.94 - gDynPulse * 0.06 - gDynBand[4] * 0.05
+            - gDynBand[5] * 0.03))
         : 0.89 + 0.11 * sin(t * 2 * M_PI / 18);
     CATransform3D pose = CATransform3DMakeScale(scale, scale, 1);
     pose = CATransform3DConcat(pose,
