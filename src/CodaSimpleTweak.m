@@ -29,12 +29,27 @@
 #include <string.h>
 #include <stdint.h>
 
-static NSString *const kVersion = @"CodaSimpleTweak v0.1.7";
+static NSString *const kVersion = @"CodaSimpleTweak v0.1.8";
 static NSString *const kAutoplayDefaultsKey =
     @"CodaSimpleTweak.autoplayOnLaunch";
 static BOOL YZAutoplayEnabled(void) {
     id v = [[NSUserDefaults standardUserDefaults]
         objectForKey:kAutoplayDefaultsKey];
+    return v ? [v boolValue] : YES;
+}
+/// Dynamic background (v0.1.8, user route A): the portrait
+/// player's blurred background layer drifts slowly (scale /
+/// translation / slight rotation) so it feels alive like the
+/// host's native landscape Metal fluid background, without
+/// touching the background pipeline or the cover itself.
+/// Default on; off = the previous static blurred background.
+static NSString *const kDynamicBackgroundDefaultsKey =
+    @"CodaSimpleTweak.dynamicBackground";
+static NSString *const kDynamicBackgroundChangedNotification =
+    @"CodaSimpleTweak.dynamicBackgroundChanged";
+static BOOL YZDynamicBackgroundEnabled(void) {
+    id v = [[NSUserDefaults standardUserDefaults]
+        objectForKey:kDynamicBackgroundDefaultsKey];
     return v ? [v boolValue] : YES;
 }
 /// Plugin-settings entry route, chosen by the user in our
@@ -435,6 +450,120 @@ static void YZSetSkeletonPulse(UIView *view, BOOL on) {
     } else {
         [view.layer removeAnimationForKey:@"yzSkeletonPulse"];
     }
+}
+
+/// Dynamic-background drift (v0.1.8). Magnitudes are scaled
+/// down from the host fluid background (NowPlayingFluid-
+/// Background.swift, upstream Wow-CaiCai/Coda): there the
+/// softened cover motif drifts +-8.5% / +-5.5% of the short
+/// side with ~16s / ~20s periods and tilts +-6.3 degrees over
+/// ~22s, over continuously rotating cover layers, at a 30fps
+/// cap, only while playing and visible; paused, the flow
+/// clock holds its place. Here one layer carries the whole
+/// background, so the same feel at gentler amplitude: scale
+/// 1.16<->1.24 (18s), drift +-12pt / +-9pt (16s / 21s),
+/// rotation +-1.6 degrees (24s), all autoreversing ease-in-
+/// out with staggered phases so the pose never repeats on a
+/// short cycle. Minimum scale 1.16 leaves >=30pt of overscan
+/// on every side even at full drift + rotation, so no edge
+/// can show at the screen borders or under the top strip.
+/// The cover, top extension, material blur and shade above
+/// stay put; only the blurred background image moves.
+static NSArray<NSString *> *YZDynamicBackgroundKeys(void) {
+    return @[@"yzDynScale", @"yzDynDriftX",
+             @"yzDynDriftY", @"yzDynRotate"];
+}
+static void YZRemoveDynamicBackground(UIView *bg) {
+    if (!bg) return;
+    for (NSString *key in YZDynamicBackgroundKeys())
+        [bg.layer removeAnimationForKey:key];
+    // Restore the layer clock: a frozen (paused) layer must
+    // not stay frozen once the animation is gone, or later
+    // transitions on this layer would never progress.
+    bg.layer.speed = 1;
+    bg.layer.timeOffset = 0;
+    bg.layer.beginTime = 0;
+}
+static void YZAddDynamicBackground(UIView *bg) {
+    if (!bg ||
+        [bg.layer animationForKey:@"yzDynScale"]) return;
+    CFTimeInterval now = CACurrentMediaTime();
+    void (^add)(NSString *, NSString *,
+                double, double, double, double) =
+        ^(NSString *key, NSString *path,
+          double from, double to,
+          double duration, double offset) {
+        CABasicAnimation *anim = [CABasicAnimation
+            animationWithKeyPath:path];
+        anim.fromValue = @(from);
+        anim.toValue = @(to);
+        anim.duration = duration;
+        anim.autoreverses = YES;
+        anim.repeatCount = HUGE_VALF;
+        anim.removedOnCompletion = NO;
+        anim.fillMode = kCAFillModeBoth;
+        anim.timingFunction = [CAMediaTimingFunction
+            functionWithName:kCAMediaTimingFunctionEaseInEaseOut];
+        // Staggered phase: start mid-swing, not at an extreme.
+        anim.beginTime = now - offset;
+        [bg.layer addAnimation:anim forKey:key];
+    };
+    add(@"yzDynScale", @"transform.scale", 1.16, 1.24, 18, 4.5);
+    add(@"yzDynDriftX", @"transform.translation.x", -12, 12, 16, 0);
+    add(@"yzDynDriftY", @"transform.translation.y", 9, -9, 21, 10.5);
+    add(@"yzDynRotate", @"transform.rotation.z",
+        -0.028, 0.028, 24, 6);
+}
+/// Freeze / resume a layer clock in place (host parity:
+/// paused, the flow holds its position instead of snapping
+/// back to rest). Affects every animation on the layer;
+/// the background layers carry no other animation.
+static void YZFreezeLayerTime(CALayer *layer) {
+    if (!layer || layer.speed == 0) return;
+    layer.timeOffset =
+        [layer convertTime:CACurrentMediaTime() fromLayer:nil];
+    layer.speed = 0;
+}
+static void YZResumeLayerTime(CALayer *layer) {
+    if (!layer || layer.speed != 0) return;
+    CFTimeInterval paused = layer.timeOffset;
+    layer.speed = 1;
+    layer.timeOffset = 0;
+    layer.beginTime = 0;
+    layer.beginTime =
+        [layer convertTime:CACurrentMediaTime() fromLayer:nil]
+        - paused;
+}
+/// Give the swipe preview background the exact same drift
+/// pose as the main background (same animations, same layer
+/// clock), so preview -> main at swipe commit does not jump.
+/// Both layers sit under ancestors with an unmodified clock
+/// (the page container only translates), so copying the
+/// timing values copies the phase.
+static void YZSyncDynamicBackground(UIView *dst, UIView *src) {
+    if (!dst || !src || dst == src) return;
+    CAAnimation *srcAnim =
+        [src.layer animationForKey:@"yzDynScale"];
+    if (!srcAnim) {
+        if ([dst.layer animationForKey:@"yzDynScale"])
+            YZRemoveDynamicBackground(dst);
+        return;
+    }
+    CAAnimation *dstAnim =
+        [dst.layer animationForKey:@"yzDynScale"];
+    if (!dstAnim ||
+        fabs(dstAnim.beginTime - srcAnim.beginTime) > 0.001) {
+        for (NSString *key in YZDynamicBackgroundKeys()) {
+            CAAnimation *anim =
+                [src.layer animationForKey:key];
+            if (anim)
+                [dst.layer addAnimation:[anim copy]
+                                 forKey:key];
+        }
+    }
+    dst.layer.speed = src.layer.speed;
+    dst.layer.timeOffset = src.layer.timeOffset;
+    dst.layer.beginTime = src.layer.beginTime;
 }
 
 #pragma mark - Karaoke label (progress-bar wipe)
@@ -947,6 +1076,24 @@ static void YZResolveNative(void) {
         forControlEvents:UIControlEventValueChanged];
     toggle.translatesAutoresizingMaskIntoConstraints = NO;
     [card addSubview:toggle];
+    UIView *dynamicCard = [[UIView alloc] init];
+    dynamicCard.backgroundColor =
+        [UIColor secondarySystemGroupedBackgroundColor];
+    dynamicCard.layer.cornerRadius = 12;
+    dynamicCard.translatesAutoresizingMaskIntoConstraints = NO;
+    [self.view addSubview:dynamicCard];
+    UILabel *dynamicLabel = [[UILabel alloc] init];
+    dynamicLabel.text = @"动态背景";
+    dynamicLabel.font = [UIFont systemFontOfSize:17];
+    dynamicLabel.translatesAutoresizingMaskIntoConstraints = NO;
+    [dynamicCard addSubview:dynamicLabel];
+    UISwitch *dynamicToggle = [[UISwitch alloc] init];
+    dynamicToggle.on = YZDynamicBackgroundEnabled();
+    [dynamicToggle addTarget:self
+        action:@selector(dynamicBackgroundToggled:)
+        forControlEvents:UIControlEventValueChanged];
+    dynamicToggle.translatesAutoresizingMaskIntoConstraints = NO;
+    [dynamicCard addSubview:dynamicToggle];
     UIView *entryCard = [[UIView alloc] init];
     entryCard.backgroundColor =
         [UIColor secondarySystemGroupedBackgroundColor];
@@ -986,7 +1133,20 @@ static void YZResolveNative(void) {
         [toggle.trailingAnchor constraintEqualToAnchor:card.trailingAnchor
             constant:-16],
         [toggle.centerYAnchor constraintEqualToAnchor:card.centerYAnchor],
-        [entryCard.topAnchor constraintEqualToAnchor:card.bottomAnchor
+        [dynamicCard.topAnchor constraintEqualToAnchor:card.bottomAnchor
+            constant:12],
+        [dynamicCard.leadingAnchor constraintEqualToAnchor:safe.leadingAnchor
+            constant:16],
+        [dynamicCard.trailingAnchor constraintEqualToAnchor:safe.trailingAnchor
+            constant:-16],
+        [dynamicCard.heightAnchor constraintEqualToConstant:56],
+        [dynamicLabel.leadingAnchor constraintEqualToAnchor:dynamicCard.leadingAnchor
+            constant:16],
+        [dynamicLabel.centerYAnchor constraintEqualToAnchor:dynamicCard.centerYAnchor],
+        [dynamicToggle.trailingAnchor constraintEqualToAnchor:dynamicCard.trailingAnchor
+            constant:-16],
+        [dynamicToggle.centerYAnchor constraintEqualToAnchor:dynamicCard.centerYAnchor],
+        [entryCard.topAnchor constraintEqualToAnchor:dynamicCard.bottomAnchor
             constant:12],
         [entryCard.leadingAnchor constraintEqualToAnchor:safe.leadingAnchor
             constant:16],
@@ -1046,6 +1206,17 @@ static void YZResolveNative(void) {
     self.entryModeButton.configuration = config;
     self.entryModeButton.titleLabel.font =
         [UIFont systemFontOfSize:17];
+}
+- (void)dynamicBackgroundToggled:(UISwitch *)toggle {
+    [[NSUserDefaults standardUserDefaults]
+        setBool:toggle.on
+        forKey:kDynamicBackgroundDefaultsKey];
+    YZLog(@"settings: dynamicBackground=%d", toggle.on);
+    // Apply at once, not on the next 0.5s tick.
+    [[NSNotificationCenter defaultCenter]
+        postNotificationName:
+            kDynamicBackgroundChangedNotification
+        object:nil];
 }
 - (void)autoplayToggled:(UISwitch *)toggle {
     [[NSUserDefaults standardUserDefaults]
@@ -1260,6 +1431,7 @@ static void YZResolveNative(void) {
 + (instancetype)shared;
 - (void)install;
 - (void)tick;
+- (void)updateDynamicBackground;
 - (void)willTransitionToSize:(CGSize)size coordinator:(id)coordinator;
 - (BOOL)handleInterceptedGeometry:(id)preferences;
 - (void)noteNowPlayingWrite:(NSDictionary *)info;
@@ -1719,6 +1891,22 @@ static void YZResolveNative(void) {
             [plugin startDisplayLink];
             YZLog(@"foreground: lyric clock re-anchored");
             [plugin tick];
+        }];
+    // Dynamic background: freeze the drift the moment the
+    // app backgrounds (host parity: its fluid background
+    // suspends on didEnterBackground); the didBecomeActive
+    // tick above resumes it if still playing on the player.
+    [[NSNotificationCenter defaultCenter]
+        addObserverForName:UIApplicationDidEnterBackgroundNotification
+        object:nil queue:[NSOperationQueue mainQueue]
+        usingBlock:^(NSNotification *n) {
+            [[YZPlugin shared] updateDynamicBackground];
+        }];
+    [[NSNotificationCenter defaultCenter]
+        addObserverForName:kDynamicBackgroundChangedNotification
+        object:nil queue:[NSOperationQueue mainQueue]
+        usingBlock:^(NSNotification *n) {
+            [[YZPlugin shared] updateDynamicBackground];
         }];
     [[NSNotificationCenter defaultCenter]
         addObserverForName:UIApplicationDidReceiveMemoryWarningNotification
@@ -3084,6 +3272,10 @@ static void YZResolveNative(void) {
     [self removeTransitionCoverNow];
 }
 - (void)tick {
+    // Before every early return below (landscape branches):
+    // the drift must freeze on the same tick that leaves the
+    // portrait player, and resume on the tick that lands.
+    [self updateDynamicBackground];
     UIWindow *window = [self hostWindow];
     if (!window) return;
     if (!self.tabs) {
@@ -5399,7 +5591,11 @@ static void YZResolveNative(void) {
     NSString *key = [NSString stringWithFormat:@"%ld|%ld|%@",
         (long)direction, (long)[row[@"id"] integerValue],
         [row[@"pic"] isKindOfClass:[NSString class]] ? row[@"pic"] : @""];
-    if ([key isEqualToString:self.swipePreviewKey]) return;
+    if ([key isEqualToString:self.swipePreviewKey]) {
+        YZSyncDynamicBackground([preview viewWithTag:8074],
+                                [root viewWithTag:8000]);
+        return;
+    }
     self.swipePreviewKey = key;
     // Fast swipe with nothing precached (or no neighbor row at
     // all) still slides a whole page in: skeleton cover block +
@@ -5518,6 +5714,11 @@ static void YZResolveNative(void) {
         CGRectMake(width - 24 - 50, titleRowY, 44, 44);
     [preview viewWithTag:8080].frame =
         CGRectMake(24, progressY + 0.5, width - 48, 3);
+    // Same drift pose as the main page (see helper): the
+    // preview is a pixel-identical stand-in, background
+    // phase included, or commit would jump.
+    YZSyncDynamicBackground(previewBg,
+                            [root viewWithTag:8000]);
 }
 
 - (void)handlePlayerSwipe:(UIPanGestureRecognizer *)pan {
@@ -5838,7 +6039,29 @@ static void YZResolveNative(void) {
     // view above it) takes over seamlessly.
     UIImage *bgImage = (pendingActive && self.pendingBackground)
         ? self.pendingBackground : coverImage;
-    if (bgImage && bg.image != bgImage) bg.image = bgImage;
+    if (bgImage && bg.image != bgImage) {
+        BOOL hadImage = bg.image != nil;
+        bg.image = bgImage;
+        // Track change / pending handover: crossfade the new
+        // background in over the old (host fluid background
+        // blends covers over 0.6s) while the drift phase runs
+        // on uninterrupted -- no restart, no black frame.
+        // Skipped while frozen (paused): a transition on a
+        // stopped layer clock would never progress. The
+        // swipe-commit swap sets the identical preview image
+        // before refresh, so it never fades here.
+        if (hadImage && bg.layer.speed != 0 &&
+            [bg.layer animationForKey:@"yzDynScale"]) {
+            CATransition *fade = [CATransition animation];
+            fade.type = kCATransitionFade;
+            fade.duration = 0.6;
+            fade.timingFunction = [CAMediaTimingFunction
+                functionWithName:
+                    kCAMediaTimingFunctionEaseInEaseOut];
+            [bg.layer addAnimation:fade
+                            forKey:@"yzDynBgFade"];
+        }
+    }
     [root viewWithTag:8001].frame = root.bounds;
     UIView *shade = [root viewWithTag:8002];
     shade.frame = root.bounds;
@@ -6068,6 +6291,61 @@ static void YZResolveNative(void) {
     }
     [self precacheNeighborCovers];
     [self layoutPanel];
+    [self updateDynamicBackground];
+}
+
+/// Dynamic-background state machine (v0.1.8), mirroring the
+/// host fluid background's running condition: animate only
+/// while playing, visible on the portrait player page, app
+/// active, Reduce Motion off. Paused / other page /
+/// landscape / backgrounded: freeze in place (phase kept,
+/// no rendering cost). Switch off / Reduce Motion / no
+/// cover yet: remove outright, back to the exact static
+/// background. Idempotent; called from tick (0.5s),
+/// refreshPlayer, backgrounding and the settings switch.
+- (void)updateDynamicBackground {
+    if (!self.playerVC) return;
+    UIView *root = self.playerVC.view;
+    UIImageView *bg = [root viewWithTag:8000];
+    if (!bg) return;
+    UIImageView *previewBg = [root viewWithTag:8074];
+    BOOL enabled = YZDynamicBackgroundEnabled() &&
+        !UIAccessibilityIsReduceMotionEnabled();
+    if (!enabled || !bg.image) {
+        if ([bg.layer animationForKey:@"yzDynScale"])
+            YZRemoveDynamicBackground(bg);
+        if (previewBg &&
+            [previewBg.layer animationForKey:@"yzDynScale"])
+            YZRemoveDynamicBackground(previewBg);
+        return;
+    }
+    BOOL visible = [self isPlayerOpen] &&
+        !self.manualLandscape && !self.manualExiting &&
+        UIApplication.sharedApplication.applicationState ==
+            UIApplicationStateActive;
+    if (!visible) {
+        // Freeze only a layer that actually carries the
+        // drift: freezing an empty layer clock would leave
+        // speed 0 / a stale timeOffset that the first real
+        // animation would then be timed against.
+        if ([bg.layer animationForKey:@"yzDynScale"])
+            YZFreezeLayerTime(bg.layer);
+        if (previewBg &&
+            [previewBg.layer animationForKey:@"yzDynScale"])
+            YZFreezeLayerTime(previewBg.layer);
+        return;
+    }
+    YZAddDynamicBackground(bg);
+    id svc = YZPlayerService();
+    BOOL playing = svc ? [YZBridge isPlaying:svc]
+                       : [self isPlaying];
+    if (playing) YZResumeLayerTime(bg.layer);
+    else YZFreezeLayerTime(bg.layer);
+    // Keep a visible preview in the same pose; a hidden one
+    // is re-synced when the next swipe builds it.
+    UIView *preview = [root viewWithTag:8070];
+    if (previewBg && preview && !preview.hidden)
+        YZSyncDynamicBackground(previewBg, bg);
 }
 
 #pragma mark Queue panel (host native)
