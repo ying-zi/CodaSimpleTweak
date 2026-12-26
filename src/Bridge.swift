@@ -285,10 +285,15 @@ private func boolValue(_ value: Any?) -> Bool {
     /// daily-recommend/FM source with an empty queue next row
     /// still advances, so it must never read as "no next".
     @objc static func hasNoNextTrack(_ service: AnyObject) -> Bool {
+        // Confirm-before-blocking: any unreadable state means
+        // "unknown", and unknown always lets the swipe through.
+        guard let index = intValue(childValue(service,
+            "currentIndex")), index >= 0 else { return false }
+        guard let repeatCase = enumCase(childValue(service,
+            "repeatMode")) else { return false }
         let shuffle = boolValue(childValue(service, "shuffleEnabled"))
         let queueCount = trackCount(childValue(service,
             shuffle ? "shuffledQueue" : "queue"))
-        let index = intValue(childValue(service, "currentIndex")) ?? -1
         if trackCount(childValue(service, "playNextList")) > 0 {
             return false
         }
@@ -297,17 +302,23 @@ private func boolValue(_ value: Any?) -> Bool {
             return false
         }
         if boolValue(childValue(service, "isFMMode")) { return false }
-        if let source = childValue(service, "source"),
-           deepFind(source, match: { mirror in
-               mirror.children.contains {
-                   $0.label == "hasMore" &&
-                   ($0.value as? Bool) == true
-               }
-           }) != nil {
-            return false
+        if let source = childValue(service, "source") {
+            let hasMore = deepFind(source) { mirror in
+                mirror.children.contains { $0.label == "hasMore" }
+            }.flatMap { found in
+                Mirror(reflecting: found).children.first {
+                    $0.label == "hasMore"
+                }?.value as? Bool
+            }
+            if hasMore == true { return false }
+            // Qishui feed whose hasMore could not be read:
+            // unknown, let it through.
+            if hasMore == nil,
+               enumCase(source) == "qishuiFeed" {
+                return false
+            }
         }
-        if enumCase(childValue(service, "repeatMode")) == "all",
-           queueCount > 1 {
+        if repeatCase == "all", queueCount > 1 {
             return false
         }
         return queueCount > 0
@@ -317,13 +328,15 @@ private func boolValue(_ value: Any?) -> Bool {
     /// at the queue start only repeat-all wraps (queue > 1).
     @objc static func hasNoPreviousTrack(_ service: AnyObject) -> Bool {
         if boolValue(childValue(service, "isFMMode")) { return true }
+        guard let index = intValue(childValue(service,
+            "currentIndex")), index >= 0 else { return false }
+        guard let repeatCase = enumCase(childValue(service,
+            "repeatMode")) else { return false }
         let shuffle = boolValue(childValue(service, "shuffleEnabled"))
         let queueCount = trackCount(childValue(service,
             shuffle ? "shuffledQueue" : "queue"))
-        let index = intValue(childValue(service, "currentIndex")) ?? -1
         if index > 0 { return false }
-        if enumCase(childValue(service, "repeatMode")) == "all",
-           queueCount > 1 {
+        if repeatCase == "all", queueCount > 1 {
             return false
         }
         return queueCount > 0
