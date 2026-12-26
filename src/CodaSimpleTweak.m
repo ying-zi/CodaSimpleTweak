@@ -883,6 +883,8 @@ static BOOL YZSeekTo(double seconds) {
 + (id)lyricsCursor:(id)service;
 + (NSArray<NSDictionary *> *)upcomingRows:(id)service;
 + (NSArray<NSDictionary *> *)neighborRows:(id)service;
++ (BOOL)hasNoNextTrack:(id)service;
++ (BOOL)hasNoPreviousTrack:(id)service;
 @end
 
 static uintptr_t gJumpUpcoming, gRemoveUpcoming;
