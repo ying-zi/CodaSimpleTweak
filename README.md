@@ -12,8 +12,14 @@ Coda 简洁版插件（dylib）。不改宿主主程序，以插件形式 hook�
 
 ## 安装
 
-把 `CodaSimpleTweak.dylib` 放进 LiveContainer 的 Coda 专属插件目录。
-装前移除旧插件 dylib，避免双底栏。
+两种方式二选一。装前移除旧插件 dylib，避免双底栏。
+
+- **自签安装**：用签名工具给官方 Coda 0.1.7 IPA 签名时，
+  把插件 dylib 一并注入（添加动态库 / 注入插件选项），
+  签名安装后打开即生效。
+- **LiveContainer 安装**：Coda 装在 LiveContainer 里时，把 dylib 放进
+  LiveContainer 中 Coda 的专属插件目录（或经插件管理导入），
+  启用该插件，重启 Coda 生效。
 
 ## 构建
 
