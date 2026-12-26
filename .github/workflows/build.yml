@@ -38,7 +38,7 @@ jobs:
             -framework MediaPlayer -framework QuartzCore -framework CoreGraphics
           file CodaSimpleTweak.dylib
           otool -L CodaSimpleTweak.dylib
-          strings CodaSimpleTweak.dylib | grep -F 'CodaSimpleTweak v0.1.6'
+          strings CodaSimpleTweak.dylib | grep -F 'CodaSimpleTweak v0.1.7'
           # Load-failure guard: the bridge class symbol must be
           # DEFINED in this dylib, with no undefined symbol left
           # for flat-namespace resolution.
