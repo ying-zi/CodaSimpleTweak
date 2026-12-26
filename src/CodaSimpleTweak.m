@@ -6265,8 +6265,15 @@ static void YZResolveNative(void) {
             UIContextMenuConfiguration *config =
                 [delegate contextMenuInteraction:ctx
                     configurationForMenuAtLocation:center];
-            if (config.actionProvider)
-                menu = config.actionProvider(@[]);
+            // actionProvider has no public getter; KVC
+            // reaches the stored block (verified by the
+            // v0.1.14 first build failing on the property).
+            id provider = [config valueForKey:@"actionProvider"];
+            if (provider) {
+                UIMenu * (^block)(NSArray<UIMenuElement *> *) =
+                    provider;
+                menu = block(@[]);
+            }
         } @catch (NSException *e) {
             YZLog(@"more menu: config extraction threw %@",
                   e.name);
