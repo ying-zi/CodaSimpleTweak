@@ -29,7 +29,7 @@
 #include <string.h>
 #include <stdint.h>
 
-static NSString *const kVersion = @"CodaSimpleTweak v0.1.5";
+static NSString *const kVersion = @"CodaSimpleTweak v0.1.6";
 static NSString *const kAutoplayDefaultsKey =
     @"CodaSimpleTweak.autoplayOnLaunch";
 static BOOL YZAutoplayEnabled(void) {
@@ -6801,6 +6801,99 @@ static void YZEnsureSupportedOverrideInstalled(void) {
     installed = anyInstalled;
 }
 
+#pragma mark - Manual-landscape artwork swipe axis
+
+/// The native artwork swipe (NowPlayingArtworkSwipe) reads
+/// translation/velocity in WINDOW coordinates
+/// (translation(in: nil)) and only begins on a mostly-horizontal
+/// window velocity. In manual landscape the interface never
+/// rotates -- the native page view is turned +-90 degrees inside
+/// a portrait window -- so a visual left/right swipe is a window
+/// up/down movement: the recognizer refuses it, and a visual
+/// up/down swipe is what changes track. The lyrics column is
+/// unaffected because a scroll view tracks touches in its own
+/// (rotated) coordinate space, not the window's.
+/// Fix: while manual landscape is settled, hand that one
+/// recognizer its window-space reading rotated back into page
+/// space. Scoped hard: window-space reads only (arg nil), the
+/// recognizer's view inside the manual native page, never a
+/// scroll view or anything inside one (lyrics keep their own
+/// chain), and identified as the artwork surface by delegate
+/// class name, falling back to its exact shape (plain overlay
+/// view carrying just this pan plus a tap). Portrait, the real
+/// host landscape, menus and our own player never see this:
+/// manualLandscape is NO there and the original IMP runs.
+static BOOL YZIsManualArtworkPan(UIPanGestureRecognizer *pan,
+                                 UIView *arg) {
+    if (arg) return NO;
+    @try {
+        YZPlugin *plugin = [YZPlugin shared];
+        if (!plugin.manualLandscape || plugin.manualExiting)
+            return NO;
+        UIView *view = pan.view;
+        UIView *page = plugin.manualNativeVC.view;
+        if (!view || !page ||
+            ![view isDescendantOfView:page]) return NO;
+        for (UIView *v = view; v && v != page;
+             v = v.superview) {
+            if ([v isKindOfClass:[UIScrollView class]])
+                return NO;
+        }
+        NSString *delegateName = pan.delegate
+            ? NSStringFromClass([pan.delegate class]) : @"";
+        if ([delegateName containsString:@"ArtworkSwipe"])
+            return YES;
+        if ([view class] != [UIView class]) return NO;
+        NSArray<UIGestureRecognizer *> *recognizers =
+            view.gestureRecognizers;
+        if (recognizers.count != 2) return NO;
+        BOOL hasTap = NO;
+        for (UIGestureRecognizer *g in recognizers) {
+            if (g == pan) continue;
+            if ([g isKindOfClass:
+                    [UITapGestureRecognizer class]]) {
+                hasTap = YES;
+            } else {
+                return NO;
+            }
+        }
+        return hasTap;
+    } @catch (NSException *e) {
+        return NO;
+    }
+}
+
+/// Window vector -> page vector: rotate by -manualAngle.
+/// angle +90deg: (x,y)->(y,-x); angle -90deg: (x,y)->(-y,x),
+/// so the page-space x the native code reads is the visual
+/// horizontal displacement in both landscape directions.
+static CGPoint YZPageSpaceVector(CGPoint windowVector) {
+    CGFloat angle = [YZPlugin shared].manualAngle;
+    CGFloat c = cos(angle), s = sin(angle);
+    return CGPointMake(c * windowVector.x + s * windowVector.y,
+                       -s * windowVector.x + c * windowVector.y);
+}
+
+static CGPoint (*gOrigPanTranslation)(id, SEL, UIView *);
+static CGPoint YZPanTranslation(id self_, SEL _cmd, UIView *view) {
+    CGPoint result = gOrigPanTranslation(self_, _cmd, view);
+    if (YZIsManualArtworkPan((UIPanGestureRecognizer *)self_,
+                             view)) {
+        return YZPageSpaceVector(result);
+    }
+    return result;
+}
+
+static CGPoint (*gOrigPanVelocity)(id, SEL, UIView *);
+static CGPoint YZPanVelocity(id self_, SEL _cmd, UIView *view) {
+    CGPoint result = gOrigPanVelocity(self_, _cmd, view);
+    if (YZIsManualArtworkPan((UIPanGestureRecognizer *)self_,
+                             view)) {
+        return YZPageSpaceVector(result);
+    }
+    return result;
+}
+
 #pragma mark - Entry
 
 
@@ -6849,5 +6942,18 @@ static void YZInit(void) {
             @selector(requestGeometryUpdateWithPreferences:
                       errorHandler:),
             (IMP)YZRequestGeometry);
+    // Artwork-swipe axis correction in manual landscape; the
+    // override itself is inert outside that state (see
+    // YZIsManualArtworkPan).
+    gOrigPanTranslation =
+        (CGPoint (*)(id, SEL, UIView *))YZInstallOverride(
+            [UIPanGestureRecognizer class],
+            @selector(translationInView:),
+            (IMP)YZPanTranslation);
+    gOrigPanVelocity =
+        (CGPoint (*)(id, SEL, UIView *))YZInstallOverride(
+            [UIPanGestureRecognizer class],
+            @selector(velocityInView:),
+            (IMP)YZPanVelocity);
     [[YZPlugin shared] install];
 }
