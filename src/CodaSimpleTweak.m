@@ -510,8 +510,18 @@ static void YZLog(NSString *format, ...);
 /// (host drift is +-8.5%/+-5.5%, tilt +-6.3deg across
 /// three layers; one layer here, so tilt is capped lower
 /// and base scale raised to keep corners covered: min
-/// scale 1.44, |x|<=13%W, |y|<=4.5%H, |tilt|<=3.6deg
+/// scale 1.51, |x|<=13%W, |y|<=4.5%H, |tilt|<=3.6deg
 /// leaves positive margin at 375/393/402/430pt widths).
+/// Pivot is the centre of the visible region BELOW the
+/// cover (user: upper half is occupied by the static
+/// cover), computed from the cover's actual bottom edge
+/// each pose, not a fixed half-screen ratio. It is baked
+/// into the transform (translate(-pivot) * scale * rotate
+/// * translate(pivot) * drift) instead of moving
+/// layer.anchorPoint: identity pose stays pixel-identical
+/// (exact compensation, no jump) and the layout code's
+/// frame assignments keep their meaning. Preview copies
+/// the transform, so it shares pivot and pose exactly.
 static UIView *YZShadeForBackground(UIView *bg) {
     if (!bg) return nil;
     NSInteger tag = bg.tag == 8074 ? 8076 : 8002;
@@ -607,7 +617,7 @@ static void YZApplyDynamicPose(UIView *bg, double dt,
     // Breathing scale: kick/bass swell + kick accent.
     // Beat swing is typically 0.05-0.12 of scale -- a swell
     // that rises and settles, not a shake.
-    double scale = 1.49 + 0.05 * sin(t * 2 * M_PI / 28)
+    double scale = 1.56 + 0.05 * sin(t * 2 * M_PI / 28)
         + lowSwell * 0.10 + gDynPulse * 0.08;
     // Left-right: low-mid deviation, presence assisting.
     // Up-down: voice deviation, bass assisting. Slow drift
@@ -631,9 +641,27 @@ static void YZApplyDynamicPose(UIView *bg, double dt,
             0.94 - gDynPulse * 0.06 - gDynBand[4] * 0.05
             - gDynBand[5] * 0.03))
         : 0.89 + 0.11 * sin(t * 2 * M_PI / 18);
-    CATransform3D pose = CATransform3DMakeScale(scale, scale, 1);
+    // Pivot: centre of the region below the cover's actual
+    // bottom edge (full-lyrics / panel: cover hidden, fall
+    // back to screen centre). Breathing and tilt turn
+    // around what the user can actually see.
+    double pivotY = 0;
+    UIView *cover = bg.tag == 8000
+        ? [bg.superview viewWithTag:8010] : nil;
+    if (cover && !cover.hidden &&
+        cover.frame.size.height > 0) {
+        double visTop = CGRectGetMaxY(cover.frame);
+        if (visTop > 0 && visTop < H)
+            pivotY = (visTop + H) / 2 - H / 2;
+    }
+    CATransform3D pose =
+        CATransform3DMakeTranslation(0, -pivotY, 0);
+    pose = CATransform3DConcat(pose,
+        CATransform3DMakeScale(scale, scale, 1));
     pose = CATransform3DConcat(pose,
         CATransform3DMakeRotation(tilt, 0, 0, 1));
+    pose = CATransform3DConcat(pose,
+        CATransform3DMakeTranslation(0, pivotY, 0));
     pose = CATransform3DConcat(pose,
         CATransform3DMakeTranslation(driftX, driftY, 0));
     [CATransaction begin];
