@@ -552,11 +552,26 @@ static UIView *YZShadeForBackground(UIView *bg) {
 /// static background (switch off) is pixel-identical.
 static NSArray<UIImageView *> *YZFlowLayers(UIView *bg) {
     if (!bg) return @[];
+    // Container carries the seam mask (below); it never
+    // transforms, so the fade boundary stays fixed against
+    // the cover while the layers flow inside it.
+    UIView *box = [bg viewWithTag:8006];
+    if (!box) {
+        box = [[UIView alloc] init];
+        box.tag = 8006;
+        box.userInteractionEnabled = NO;
+        box.clipsToBounds = YES;
+        box.frame = bg.bounds;
+        box.autoresizingMask =
+            UIViewAutoresizingFlexibleWidth |
+            UIViewAutoresizingFlexibleHeight;
+        [bg addSubview:box];
+    }
     NSMutableArray<UIImageView *> *layers =
         [NSMutableArray arrayWithCapacity:2];
     for (NSInteger tag = 8004; tag <= 8005; tag++) {
         UIImageView *layer =
-            (UIImageView *)[bg viewWithTag:tag];
+            (UIImageView *)[box viewWithTag:tag];
         if (!layer) {
             layer = [[UIImageView alloc] init];
             layer.tag = tag;
@@ -565,17 +580,58 @@ static NSArray<UIImageView *> *YZFlowLayers(UIView *bg) {
             layer.clipsToBounds = YES;
             layer.userInteractionEnabled = NO;
             layer.hidden = YES;
-            layer.frame = bg.bounds;
+            layer.frame = box.bounds;
             layer.autoresizingMask =
                 UIViewAutoresizingFlexibleWidth |
                 UIViewAutoresizingFlexibleHeight;
-            [bg addSubview:layer];
+            [box addSubview:layer];
         }
         UIImage *image = [(UIImageView *)bg image];
         if (layer.image != image) layer.image = image;
         [layers addObject:layer];
     }
     return layers;
+}
+/// Seam attenuation (user: the join at the cover must stay
+/// natural): flow layers fade in over a ~180pt band
+/// straddling the cover's bottom edge -- fully transparent
+/// above it (static base + top extension own the seam,
+/// colour stays aligned with the cover bottom), full
+/// strength well below it where the eye actually is. The
+/// mask lives on the untransformed container, so the fade
+/// boundary itself never moves: no travelling edge, no
+/// colour step crawling out from under the cover.
+static void YZApplySeamMask(UIView *bg, double coverBottom) {
+    UIView *box = [bg viewWithTag:8006];
+    if (!box) return;
+    double H = bg.bounds.size.height;
+    if (H <= 0) return;
+    if (coverBottom <= 0 || coverBottom >= H)
+        coverBottom = H * 0.53;
+    double fadeTop = MAX(0, (coverBottom - 40) / H);
+    double fadeBottom = MIN(1, (coverBottom + 140) / H);
+    CAGradientLayer *mask =
+        (CAGradientLayer *)box.layer.mask;
+    if (!mask) {
+        mask = [CAGradientLayer layer];
+        mask.colors = @[
+            (id)[UIColor clearColor].CGColor,
+            (id)[UIColor blackColor].CGColor];
+        box.layer.mask = mask;
+    }
+    [CATransaction begin];
+    [CATransaction setDisableActions:YES];
+    mask.frame = box.bounds;
+    mask.locations = @[@(fadeTop), @(fadeBottom)];
+    [CATransaction commit];
+}
+static double YZCoverBottomForBackground(UIView *bg) {
+    NSInteger tag = bg.tag == 8074 ? 8071 : 8010;
+    UIView *cover = [bg.superview viewWithTag:tag];
+    if (cover && !cover.hidden &&
+        cover.frame.size.height > 0)
+        return CGRectGetMaxY(cover.frame);
+    return 0;
 }
 static void YZResetDynamicBackground(UIView *bg) {
     if (!bg) return;
@@ -597,6 +653,7 @@ static void YZSyncDynamicBackground(UIView *dst, UIView *src) {
     if (!dst || !src || dst == src) return;
     NSArray<UIImageView *> *dstFlow = YZFlowLayers(dst);
     NSArray<UIImageView *> *srcFlow = YZFlowLayers(src);
+    YZApplySeamMask(dst, YZCoverBottomForBackground(dst));
     [CATransaction begin];
     [CATransaction setDisableActions:YES];
     dst.layer.transform = src.layer.transform;
@@ -722,14 +779,10 @@ static void YZApplyDynamicPose(UIView *bg, double dt,
     // back to screen centre). All three layers flow around
     // what the user can actually see.
     double pivotY = 0;
-    UIView *cover = bg.tag == 8000
-        ? [bg.superview viewWithTag:8010] : nil;
-    if (cover && !cover.hidden &&
-        cover.frame.size.height > 0) {
-        double visTop = CGRectGetMaxY(cover.frame);
-        if (visTop > 0 && visTop < H)
-            pivotY = (visTop + H) / 2 - H / 2;
-    }
+    double coverBottom = YZCoverBottomForBackground(bg);
+    if (coverBottom > 0 && coverBottom < H)
+        pivotY = (coverBottom + H) / 2 - H / 2;
+    YZApplySeamMask(bg, coverBottom);
     // Flow layers: counter-drifting copies at larger scale
     // and partial alpha. Relative motion against the base
     // (and each other) is the internal flow -- colour
