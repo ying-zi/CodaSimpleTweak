@@ -250,4 +250,82 @@ private func boolValue(_ value: Any?) -> Bool {
         if !next.isEmpty { next["nextSource"] = source }
         return [prev, next]
     }
+
+    /// Case name of an enum stored inside Published/Optional
+    /// layers (Mirror labels enum children with the case name).
+    private static func enumCase(_ value: Any?) -> String? {
+        guard let value else { return nil }
+        let found = deepFind(value) { mirror in
+            mirror.displayStyle == .enum &&
+            mirror.children.first?.label != nil
+        }
+        guard let found else { return nil }
+        return Mirror(reflecting: found).children.first?.label
+    }
+
+    private static func trackCount(_ value: Any?) -> Int {
+        guard let value else { return 0 }
+        let array = deepFind(value) { mirror in
+            mirror.displayStyle == .collection &&
+            mirror.children.contains {
+                mirrorChildren($0.value)["id"] is Int &&
+                mirrorChildren($0.value)["name"] is String
+            }
+        }
+        guard let array else { return 0 }
+        return Mirror(reflecting: array).children.count
+    }
+
+    /// Host advance inputs (PlaybackAdvancePlan.next /
+    /// previousIndex, Core/Player/PlaybackQueuePlan.swift):
+    /// next exists via play-next list, queue, fmUpcoming, FM
+    /// mode, a Qishui feed with more to load, or repeat-all
+    /// wrapping to the first track. Only when none of those
+    /// hold is the current track really the last one -- a
+    /// daily-recommend/FM source with an empty queue next row
+    /// still advances, so it must never read as "no next".
+    @objc static func hasNoNextTrack(_ service: AnyObject) -> Bool {
+        let shuffle = boolValue(childValue(service, "shuffleEnabled"))
+        let queueCount = trackCount(childValue(service,
+            shuffle ? "shuffledQueue" : "queue"))
+        let index = intValue(childValue(service, "currentIndex")) ?? -1
+        if trackCount(childValue(service, "playNextList")) > 0 {
+            return false
+        }
+        if index + 1 < queueCount { return false }
+        if trackCount(childValue(service, "fmUpcoming")) > 0 {
+            return false
+        }
+        if boolValue(childValue(service, "isFMMode")) { return false }
+        if let source = childValue(service, "source"),
+           deepFind(source, match: { mirror in
+               mirror.children.contains {
+                   $0.label == "hasMore" &&
+                   ($0.value as? Bool) == true
+               }
+           }) != nil {
+            return false
+        }
+        if enumCase(childValue(service, "repeatMode")) == "all",
+           queueCount > 1 {
+            return false
+        }
+        return queueCount > 0
+    }
+
+    /// Previous mirrors previousIndex: FM never goes back;
+    /// at the queue start only repeat-all wraps (queue > 1).
+    @objc static func hasNoPreviousTrack(_ service: AnyObject) -> Bool {
+        if boolValue(childValue(service, "isFMMode")) { return true }
+        let shuffle = boolValue(childValue(service, "shuffleEnabled"))
+        let queueCount = trackCount(childValue(service,
+            shuffle ? "shuffledQueue" : "queue"))
+        let index = intValue(childValue(service, "currentIndex")) ?? -1
+        if index > 0 { return false }
+        if enumCase(childValue(service, "repeatMode")) == "all",
+           queueCount > 1 {
+            return false
+        }
+        return queueCount > 0
+    }
 }
