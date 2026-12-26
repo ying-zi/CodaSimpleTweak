@@ -52,22 +52,6 @@ static BOOL YZDynamicBackgroundEnabled(void) {
         objectForKey:kDynamicBackgroundDefaultsKey];
     return v ? [v boolValue] : YES;
 }
-/// Lock-screen portrait (v0.1.12, user idea): no true
-/// artist portrait in the track model (ArtistRef is id+name
-/// only, album picUrl is the only image), so compose a
-/// pseudo-portrait -- sharp square cover in the upper-middle
-/// visible region, Gaussian-blurred cover extending above
-/// and below, same recipe as the portrait player page --
-/// and feed it as NowPlaying artwork so iOS fills the lock
-/// screen. Default on: host lock-screen lyrics write the
-/// TITLE, not the artwork, so the two never fight.
-static NSString *const kLockPortraitDefaultsKey =
-    @"CodaSimpleTweak.lockScreenPortrait";
-static BOOL YZLockPortraitEnabled(void) {
-    id v = [[NSUserDefaults standardUserDefaults]
-        objectForKey:kLockPortraitDefaultsKey];
-    return v ? [v boolValue] : YES;
-}
 /// Plugin-settings entry route, chosen by the user in our
 /// settings page (pull-down selector, never two switches --
 /// switches would imply both can be off and lock the user
@@ -469,277 +453,6 @@ static void YZSetSkeletonPulse(UIView *view, BOOL on) {
 }
 
 static void YZLog(NSString *format, ...);
-
-#pragma mark - Lock-screen pseudo-portrait (v0.1.12)
-
-/// Host chain (upstream NowPlayingManager): updateMetadata
-/// writes title/artist/album/duration, then async loads the
-/// square album pic at 1024px and rewrites info with that
-/// artwork; updateElapsed rewrites the SAME info dict (same
-/// artwork object) on play/pause/seek. Lock-screen lyrics
-/// rewrite the TITLE per line, never the artwork. So the
-/// clean intercept is the setNowPlayingInfo: hook we already
-/// install for lyric capture: swap only the artwork value,
-/// cache by original artwork identity (stable across elapsed
-/// and lyric-line writes, new object per track), synthesise
-/// once per track on a background queue, and substitute the
-/// cached pseudo-portrait synchronously on every later write.
-/// No per-line work, no fight with lock lyrics.
-static void (*gOrigSetNowPlayingInfo)(id, SEL, NSDictionary *);
-static BOOL gLockApplyingOwnWrite;
-static NSMutableDictionary<NSString *, NSDictionary *> *
-    YZLockCache(void) {
-    static NSMutableDictionary *cache;
-    static dispatch_once_t once;
-    dispatch_once(&once, ^{
-        cache = [NSMutableDictionary dictionary];
-    });
-    return cache;
-}
-static NSMutableArray<NSString *> *YZLockCacheOrder(void) {
-    static NSMutableArray *order;
-    static dispatch_once_t once;
-    dispatch_once(&once, ^{
-        order = [NSMutableArray array];
-    });
-    return order;
-}
-static NSMutableSet<NSString *> *YZLockPending(void) {
-    static NSMutableSet *pending;
-    static dispatch_once_t once;
-    dispatch_once(&once, ^{
-        pending = [NSMutableSet set];
-    });
-    return pending;
-}
-static NSString *YZLockKey(id artwork) {
-    return [NSString stringWithFormat:@"%p", artwork];
-}
-static void YZWriteNowPlayingInfo(NSDictionary *info) {
-    gLockApplyingOwnWrite = YES;
-    if (gOrigSetNowPlayingInfo) {
-        gOrigSetNowPlayingInfo(
-            [MPNowPlayingInfoCenter defaultCenter],
-            @selector(setNowPlayingInfo:), info);
-    } else {
-        [MPNowPlayingInfoCenter defaultCenter].nowPlayingInfo =
-            info;
-    }
-    gLockApplyingOwnWrite = NO;
-}
-
-/// Compose the pseudo-portrait: 900x1950 (9:19.5). Blurred
-/// cover fills the canvas; the sharp cover sits full-width
-/// in the upper-middle (top ~17%, under the clock, bottom
-/// fade ending above the lock-screen player card which
-/// covers roughly the lower third); top/bottom gradients
-/// keep clock and card readable. A source that is already
-/// a tall portrait is used as-is, aspect-filled.
-static UIImage *YZComposeLockPortrait(UIImage *cover) {
-    if (!cover || cover.size.width < 8 ||
-        cover.size.height < 8) return nil;
-    CGSize canvas = CGSizeMake(900, 1950);
-    UIGraphicsImageRendererFormat *fmt =
-        [[UIGraphicsImageRendererFormat alloc] init];
-    fmt.scale = 1;
-    fmt.opaque = YES;
-    CGFloat aspect = cover.size.height / cover.size.width;
-    UIImage *blurred = YZBlurredBackgroundImage(cover);
-    return [[[UIGraphicsImageRenderer alloc]
-        initWithSize:canvas format:fmt]
-        imageWithActions:^(UIGraphicsImageRendererContext *ctx) {
-            CGContextRef cg = ctx.CGContext;
-            // Blurred extension fills everything first.
-            UIImage *fill = blurred ?: cover;
-            CGFloat fillScale = MAX(canvas.width / fill.size.width,
-                                    canvas.height / fill.size.height) * 1.12;
-            CGSize fillSize = CGSizeMake(
-                fill.size.width * fillScale,
-                fill.size.height * fillScale);
-            [fill drawInRect:CGRectMake(
-                (canvas.width - fillSize.width) / 2,
-                (canvas.height - fillSize.height) / 2,
-                fillSize.width, fillSize.height)];
-            if (aspect > 1.35) {
-                // Already a portrait: sharp full-bleed.
-                CGFloat sc = MAX(canvas.width / cover.size.width,
-                                 canvas.height / cover.size.height);
-                CGSize sz = CGSizeMake(cover.size.width * sc,
-                                       cover.size.height * sc);
-                [cover drawInRect:CGRectMake(
-                    (canvas.width - sz.width) / 2,
-                    (canvas.height - sz.height) / 2,
-                    sz.width, sz.height)];
-            } else {
-                // Sharp cover, full width, top at 17% so the
-                // clock sits on blurred extension and the
-                // cover body is in the visible region.
-                CGFloat cw = canvas.width;
-                CGFloat ch = MIN(cw * aspect, canvas.height * 0.52);
-                CGRect coverRect = CGRectMake(
-                    0, canvas.height * 0.17, cw, ch);
-                // Fade cover top/bottom into the blur with a
-                // destination-in gradient on an offscreen copy.
-                UIGraphicsImageRendererFormat *cfmt =
-                    [[UIGraphicsImageRendererFormat alloc] init];
-                cfmt.scale = 1;
-                cfmt.opaque = NO;
-                UIImage *faded = [[[UIGraphicsImageRenderer alloc]
-                    initWithSize:coverRect.size format:cfmt]
-                    imageWithActions:
-                        ^(UIGraphicsImageRendererContext *cctx) {
-                    [cover drawInRect:CGRectMake(
-                        0, 0, coverRect.size.width,
-                        coverRect.size.height)];
-                    CGContextRef ccg = cctx.CGContext;
-                    CGColorSpaceRef cs =
-                        CGColorSpaceCreateDeviceRGB();
-                    CGFloat locs[4] = {0, 0.14, 0.72, 1};
-                    CGFloat comps[16] = {
-                        0,0,0,0,  0,0,0,1,  0,0,0,1,  0,0,0,0};
-                    CGGradientRef grad = CGGradientCreateWithColorComponents(
-                        cs, comps, locs, 4);
-                    CGContextSetBlendMode(ccg,
-                        kCGBlendModeDestinationIn);
-                    CGContextDrawLinearGradient(ccg, grad,
-                        CGPointMake(0, 0),
-                        CGPointMake(0, coverRect.size.height), 0);
-                    CGGradientRelease(grad);
-                    CGColorSpaceRelease(cs);
-                }];
-                [faded drawInRect:coverRect];
-            }
-            // Readability gradients: clock zone + card zone.
-            CGColorSpaceRef cs = CGColorSpaceCreateDeviceRGB();
-            CGFloat topLocs[2] = {0, 1};
-            CGFloat topComps[8] = {0,0,0,0.38, 0,0,0,0};
-            CGGradientRef topGrad =
-                CGGradientCreateWithColorComponents(
-                    cs, topComps, topLocs, 2);
-            CGContextDrawLinearGradient(cg, topGrad,
-                CGPointMake(0, 0),
-                CGPointMake(0, canvas.height * 0.22), 0);
-            CGGradientRelease(topGrad);
-            CGFloat botComps[8] = {0,0,0,0, 0,0,0,0.45};
-            CGGradientRef botGrad =
-                CGGradientCreateWithColorComponents(
-                    cs, botComps, topLocs, 2);
-            CGContextDrawLinearGradient(cg, botGrad,
-                CGPointMake(0, canvas.height * 0.62),
-                CGPointMake(0, canvas.height), 0);
-            CGGradientRelease(botGrad);
-            CGColorSpaceRelease(cs);
-        }];
-}
-
-static MPMediaItemArtwork *YZMakeLockArtwork(UIImage *pseudo,
-                                            UIImage *source) {
-    __block BOOL logged = NO;
-    return [[MPMediaItemArtwork alloc]
-        initWithBoundsSize:pseudo.size
-        requestHandler:^UIImage *(CGSize size) {
-            if (!logged) {
-                logged = YES;
-                YZLog(@"lock portrait: artwork requested "
-                      @"%.0fx%.0f", size.width, size.height);
-            }
-            // Tall request = lock-screen full-bleed: pseudo.
-            // Square request = our own player/capsule and
-            // Control Centre thumbnails: original cover,
-            // untouched.
-            return size.height > size.width * 1.15
-                ? pseudo : source;
-        }];
-}
-
-/// Returns the info dict to actually write (artwork swapped
-/// when a cached pseudo exists), scheduling synthesis on
-/// first sight of a track's artwork.
-static NSDictionary *YZLockInfoForWrite(NSDictionary *info) {
-    if (!info || gLockApplyingOwnWrite ||
-        !YZLockPortraitEnabled()) return info;
-    id artwork = info[MPMediaItemPropertyArtwork];
-    if (![artwork isKindOfClass:[MPMediaItemArtwork class]])
-        return info;
-    for (NSDictionary *entry in YZLockCache().allValues) {
-        if (entry[@"pseudo"] == artwork) return info;
-    }
-    NSString *key = YZLockKey(artwork);
-    NSDictionary *entry = YZLockCache()[key];
-    if (entry) {
-        NSMutableDictionary *copy = [info mutableCopy];
-        copy[MPMediaItemPropertyArtwork] = entry[@"pseudo"];
-        return copy;
-    }
-    if ([YZLockPending() containsObject:key]) return info;
-    [YZLockPending() addObject:key];
-    UIImage *source = [(MPMediaItemArtwork *)artwork
-        imageWithSize:CGSizeMake(1024, 1024)];
-    if (!source) {
-        [YZLockPending() removeObject:key];
-        return info;
-    }
-    dispatch_async(dispatch_get_global_queue(
-            QOS_CLASS_USER_INITIATED, 0), ^{
-        UIImage *pseudo = YZComposeLockPortrait(source);
-        dispatch_async(dispatch_get_main_queue(), ^{
-            [YZLockPending() removeObject:key];
-            if (!pseudo) return;
-            MPMediaItemArtwork *pseudoArt =
-                YZMakeLockArtwork(pseudo, source);
-            YZLockCache()[key] = @{
-                @"orig": artwork,
-                @"pseudo": pseudoArt,
-                @"source": source,
-            };
-            [YZLockCacheOrder() removeObject:key];
-            [YZLockCacheOrder() addObject:key];
-            while (YZLockCacheOrder().count > 3) {
-                NSString *old = YZLockCacheOrder().firstObject;
-                [YZLockCacheOrder() removeObjectAtIndex:0];
-                [YZLockCache() removeObjectForKey:old];
-            }
-            YZLog(@"lock portrait: composed %.0fx%.0f",
-                  pseudo.size.width, pseudo.size.height);
-            if (!YZLockPortraitEnabled()) return;
-            NSDictionary *current =
-                [MPNowPlayingInfoCenter defaultCenter]
-                    .nowPlayingInfo;
-            // Only rewrite if this track is still current
-            // (same original artwork object in the centre).
-            if (current[MPMediaItemPropertyArtwork] == artwork) {
-                NSMutableDictionary *copy =
-                    [current mutableCopy];
-                copy[MPMediaItemPropertyArtwork] = pseudoArt;
-                YZWriteNowPlayingInfo(copy);
-            }
-        });
-    });
-    return info;
-}
-
-/// Settings toggle: apply at once. Off restores the host's
-/// original artwork in the centre; on runs the current info
-/// through the same substitution path.
-static void YZLockPortraitApplySetting(void) {
-    NSDictionary *current =
-        [MPNowPlayingInfoCenter defaultCenter].nowPlayingInfo;
-    if (!current) return;
-    if (YZLockPortraitEnabled()) {
-        NSDictionary *next = YZLockInfoForWrite(current);
-        if (next != current) YZWriteNowPlayingInfo(next);
-        return;
-    }
-    id artwork = current[MPMediaItemPropertyArtwork];
-    for (NSDictionary *entry in YZLockCache().allValues) {
-        if (entry[@"pseudo"] == artwork) {
-            NSMutableDictionary *copy = [current mutableCopy];
-            copy[MPMediaItemPropertyArtwork] = entry[@"orig"];
-            YZWriteNowPlayingInfo(copy);
-            return;
-        }
-    }
-}
 
 
 /// Dynamic background (v0.1.8 route A; v0.1.9 rhythm).
@@ -1689,24 +1402,6 @@ static void YZResolveNative(void) {
         forControlEvents:UIControlEventValueChanged];
     dynamicToggle.translatesAutoresizingMaskIntoConstraints = NO;
     [dynamicCard addSubview:dynamicToggle];
-    UIView *lockCard = [[UIView alloc] init];
-    lockCard.backgroundColor =
-        [UIColor secondarySystemGroupedBackgroundColor];
-    lockCard.layer.cornerRadius = 12;
-    lockCard.translatesAutoresizingMaskIntoConstraints = NO;
-    [self.view addSubview:lockCard];
-    UILabel *lockLabel = [[UILabel alloc] init];
-    lockLabel.text = @"锁屏写真";
-    lockLabel.font = [UIFont systemFontOfSize:17];
-    lockLabel.translatesAutoresizingMaskIntoConstraints = NO;
-    [lockCard addSubview:lockLabel];
-    UISwitch *lockToggle = [[UISwitch alloc] init];
-    lockToggle.on = YZLockPortraitEnabled();
-    [lockToggle addTarget:self
-        action:@selector(lockPortraitToggled:)
-        forControlEvents:UIControlEventValueChanged];
-    lockToggle.translatesAutoresizingMaskIntoConstraints = NO;
-    [lockCard addSubview:lockToggle];
     UIView *entryCard = [[UIView alloc] init];
     entryCard.backgroundColor =
         [UIColor secondarySystemGroupedBackgroundColor];
@@ -1759,20 +1454,7 @@ static void YZResolveNative(void) {
         [dynamicToggle.trailingAnchor constraintEqualToAnchor:dynamicCard.trailingAnchor
             constant:-16],
         [dynamicToggle.centerYAnchor constraintEqualToAnchor:dynamicCard.centerYAnchor],
-        [lockCard.topAnchor constraintEqualToAnchor:dynamicCard.bottomAnchor
-            constant:12],
-        [lockCard.leadingAnchor constraintEqualToAnchor:safe.leadingAnchor
-            constant:16],
-        [lockCard.trailingAnchor constraintEqualToAnchor:safe.trailingAnchor
-            constant:-16],
-        [lockCard.heightAnchor constraintEqualToConstant:56],
-        [lockLabel.leadingAnchor constraintEqualToAnchor:lockCard.leadingAnchor
-            constant:16],
-        [lockLabel.centerYAnchor constraintEqualToAnchor:lockCard.centerYAnchor],
-        [lockToggle.trailingAnchor constraintEqualToAnchor:lockCard.trailingAnchor
-            constant:-16],
-        [lockToggle.centerYAnchor constraintEqualToAnchor:lockCard.centerYAnchor],
-        [entryCard.topAnchor constraintEqualToAnchor:lockCard.bottomAnchor
+        [entryCard.topAnchor constraintEqualToAnchor:dynamicCard.bottomAnchor
             constant:12],
         [entryCard.leadingAnchor constraintEqualToAnchor:safe.leadingAnchor
             constant:16],
@@ -1843,12 +1525,6 @@ static void YZResolveNative(void) {
         postNotificationName:
             kDynamicBackgroundChangedNotification
         object:nil];
-}
-- (void)lockPortraitToggled:(UISwitch *)toggle {
-    [[NSUserDefaults standardUserDefaults]
-        setBool:toggle.on forKey:kLockPortraitDefaultsKey];
-    YZLog(@"settings: lockScreenPortrait=%d", toggle.on);
-    YZLockPortraitApplySetting();
 }
 - (void)autoplayToggled:(UISwitch *)toggle {
     [[NSUserDefaults standardUserDefaults]
@@ -7566,15 +7242,10 @@ static void YZResolveNative(void) {
 
 #pragma mark - Now Playing write capture
 
+static void (*gOrigSetNowPlayingInfo)(id, SEL, NSDictionary *);
 static void YZSetNowPlayingInfo(id self_, SEL _cmd, NSDictionary *info) {
     if (info) [[YZPlugin shared] noteNowPlayingWrite:info];
-    NSDictionary *next = info;
-    @try { next = YZLockInfoForWrite(info); }
-    @catch (NSException *e) {
-        YZLog(@"lock portrait exception: %@", e);
-        next = info;
-    }
-    gOrigSetNowPlayingInfo(self_, _cmd, next ?: info);
+    gOrigSetNowPlayingInfo(self_, _cmd, info);
 }
 
 #pragma mark - Early native chrome hiding
